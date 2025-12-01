@@ -16,13 +16,13 @@ test_latency_local
 # Logs and runtime files
 logs/*.log
 logs/*.pid
-*.cpio
-initramfs*
 .pids/
 
 # Documentation (moved to docs/)
 Originals_For_Reference/
 problemas.txt
+temp_p6_test
+intrucoes_completas.md
 
 # Old/deprecated files
 Makefile.old
