@@ -1,0 +1,33 @@
+# IDEs
+.idea/
+.vscode/
+.trae/
+
+# Build artifacts
+build/
+*.o
+*.a
+*.so
+main_system
+main_sequential
+show_latency
+test_latency_local
+
+# Logs and runtime files
+logs/*.log
+logs/*.pid
+*.cpio
+initramfs*
+.pids/
+
+# Documentation (moved to docs/)
+Originals_For_Reference/
+problemas.txt
+
+# Old/deprecated files
+Makefile.old
+
+# Temporary files
+*~
+*.bak
+*.tmp
