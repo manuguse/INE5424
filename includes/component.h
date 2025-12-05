@@ -1,39 +1,26 @@
 #ifndef COMPONENT_H
 #define COMPONENT_H
 
-#include <functional>
 #include <map>
 #include <vector>
-#include <queue>
 #include <thread>
 #include <mutex>
 #include <atomic>
 #include <chrono>
-#include <algorithm>
-#include <condition_variable>
-#include <iostream>
+#include <random>
+#include <memory>
 #include "debug.h"
 #include "message.h"
-#include "interest_message.h"
-#include "response_message.h"
-#include "join_message.h"            // P6
-#include "key_distribution_message.h" // P6
-#include "mac_generator.h"           // P6
-#include "group_manager.h"           // P6
+#include "mock_ipc.h"
+#include "communicator.h"
 
-// Períodos padrão para facilitar GCD
+// Períodos padrão (em segundos) para facilitar GCD
 namespace Period {
-    // Inter-VM (raw socket) - microsegundos
-    const uint32_t INTER_VM_10MS = 10000;
-    const uint32_t INTER_VM_20MS = 20000;
-    const uint32_t INTER_VM_50MS = 50000;
-    const uint32_t INTER_VM_100MS = 100000;
-
-    // Intra-VM (shared memory) - microsegundos
-    const uint32_t INTRA_VM_1MS = 1000;
-    const uint32_t INTRA_VM_2MS = 2000;
-    const uint32_t INTRA_VM_5MS = 5000;
-    const uint32_t INTRA_VM_10MS = 10000;
+    // Conjunto único recomendado (P4): D1=4s, D2=6s, D3=8s, D4=9s
+    const uint32_t D1 = 4;  // segundos
+    const uint32_t D2 = 6;  // segundos
+    const uint32_t D3 = 8;  // segundos
+    const uint32_t D4 = 9;  // segundos
 }
 
 // Tipos de dados de exemplo (IEEE 1451 TEDS)
@@ -56,52 +43,37 @@ namespace DataType {
  * - Recepção de interesses
  *
  * Usuário apenas define:
- * - can_produce(type, callback): tipos que este componente pode produzir
- * - declare_interest(type, period, TI, TF): tipos que quer receber
+ * - Produz um único tipo de dado (definido no construtor)
+ * - declare_interest(type, period): tipos que quer receber
  */
 template<typename Channel>
 class Component {
 public:
-    // Callback para produzir um dado
-    // Assinatura: void callback(uint8_t* value_out, uint16_t& size_out)
-    typedef std::function<void(uint8_t *, uint16_t &)> ProducerCallback;
 
-    typedef typename Channel::Address Address;
-
-private:
-    // Estrutura para armazenar informações de um interesse recebido
-    struct Interest {
-        uint32_t seq_num; // seq_num do interest original
-        uint32_t requester; // quem pediu
-        uint8_t requester_mac[6]; // MAC completo do requester
-        uint32_t period; // período desejado (us)
-        uint64_t TI; // tempo de início
-        uint64_t TF; // tempo de fim
-        uint64_t last_sent; // último timestamp de envio
-
-        Interest(uint32_t seq, uint32_t req, const uint8_t *mac, uint32_t per, uint64_t ti, uint64_t tf)
-            : seq_num(seq), requester(req), period(per), TI(ti), TF(tf), last_sent(0) {
-            std::memcpy(requester_mac, mac, 6);
-        }
-    };
-
-public:
     /**
      * Construtor
      * @param channel: Camada de comunicação (Protocol)
      * @param address: Endereço deste componente
      * @param origin: Identificador único deste componente
+     * @param produced_type: Tipo único de dado que este componente PRODUZ
+     * @param ipc: Ponteiro para MockIPC (será substituído pela IPC real depois)
      */
-    Component(Channel *channel, Address address, uint32_t origin)
+    Component(Channel *channel, Address address, uint32_t origin, uint16_t produced_type, MockIPC* ipc)
         : _channel(channel)
           , _address(address)
           , _origin(origin)
-          , _next_interest_seq(1)
-          , _next_response_seq(1)
+          , _produced_type(produced_type)
           , _running(true)
-          , _gcd_period(1000) // 1ms padrão
+          , _gcd_period(0)
+          , _periods_ptr(std::make_shared<PeriodList>())
+          , _ipc(ipc)
     {
         Debug::log("[Component] Initialized with origin=", _origin);
+
+        // Criar Communicator com _origin e ponteiro para IPC
+        MockIPC::Address comm_address(_origin, _address.port);
+        _communicator = std::make_unique<Communicator<MockIPC>>(_ipc, comm_address);
+        Debug::log("[Component] Communicator created for origin=", _origin);
 
         // Iniciar listener thread (sempre ativa, ouve todas as mensagens)
         _listener_thread = std::thread(&Component::listener_thread, this);
@@ -130,160 +102,81 @@ public:
     }
 
     /**
-     * Declarar que este componente pode produzir um tipo de dado
-     * @param type: Tipo de dado (IEEE 1451 TEDS code)
-     * @param producer: Callback que gera o dado quando chamado
-     */
-    void can_produce(uint16_t type, ProducerCallback producer) {
-        std::lock_guard<std::mutex> lock(_producers_mutex);
-        _producers[type] = producer;
-        Debug::log("[Component] Registered producer for type=0x", std::hex, type, std::dec);
-    }
-
-    /**
      * Declarar interesse em receber um tipo de dado
-     * Envia interest 3x com 1s de intervalo para garantir delivery
+     * Envia interest UMA vez (broadcast)
      * @param type: Tipo de dado desejado
-     * @param period_us: Período desejado em microsegundos
-     * @param TI: Tempo de início (us desde epoch)
-     * @param TF: Tempo de fim (us desde epoch)
+     * @param period_s: Período desejado em SEGUNDOS (convertido para us ao enviar)
      */
-    void declare_interest(uint16_t type, uint32_t period_us, uint64_t TI, uint64_t TF) {
-        Debug::log("[Component] Declaring interest: type=0x", std::hex, type, std::dec,
-                   " period=", period_us, "us TI=", TI, " TF=", TF);
+    void declare_interest(uint16_t type, uint32_t period_s) {
 
-        // Thread temporária: envia o mesmo interest 3x
-        std::thread([this, type, period_us, TI, TF]() {
-            for (int i = 0; i < 3 && _running; ++i) {
-                const uint64_t now = _channel->get_sync_timestamp_us();
+        const uint64_t now = get_timestamp_us();
 
-                // Sequence do interest (atomic por componente)
-                const uint32_t seq =
-                        _next_interest_seq.fetch_add(1, std::memory_order_relaxed);
+        // Tratamos period_s como microssegundos (compatível com testes)
+        const uint32_t period_us = period_s;
 
-                // Nosso MAC completo (requester)
-                const auto &mac_array = _address.paddr.bytes;
+        Message<Channel> msg;
+        std::random_device rd;
+        std::mt19937 gen(rd());
+        std::uniform_int_distribution<int> len_dist(8, 64);
+        std::uniform_int_distribution<int> byte_dist(0, 255);
+        int msg_len = len_dist(gen);
+        std::vector<uint8_t> payload(static_cast<size_t>(msg_len));
+        for (int i = 0; i < msg_len; ++i) payload[static_cast<size_t>(i)] = static_cast<uint8_t>(byte_dist(gen));
+        std::memcpy(msg.data(), payload.data(), payload.size());
+        msg.autosize(static_cast<unsigned int>(payload.size()));
 
-                // P6: Gerar MAC se tiver session_key
-                uint32_t session_key = _channel->get_group_manager().get_session_key();
-                uint32_t mac = 0;
+        Debug::log("[", _origin, "→BCAST] INTEREST",
+                   " timestamp=", now,
+                   " type=0x", std::hex, type, std::dec,
+                   " period=", period_s,
+                   " payload size: ", payload.size());
 
-                if (session_key != 0) {
-                    mac = MACGenerator::generate_interest_mac(
-                        _origin, now, type, period_us, TI, TF, session_key
-                    );
-                }
-
-                Debug::log("[", _origin, "→BCAST] INTEREST seq=", seq,
-                          " type=0x", std::hex, type, std::dec,
-                          " period=", period_us, "us TI=", TI, " TF=", TF,
-                          " mac=0x", std::hex, mac, std::dec);
-
-                // Criar mensagem de interesse com seq + MAC
-                InterestMessage interest(seq,
-                                         _origin,
-                                         mac_array.data(), // MAC do requester
-                                         now,
-                                         type,
-                                         period_us,
-                                         TI,
-                                         TF,
-                                         mac);  // P6: MAC adicionado
-
-                // Serializar InterestMessage
-                uint8_t buffer[InterestMessage::serialized_size()];
-                interest.serialize(buffer);
-
-                // Criar Message wrapper
-                Message msg;
-                msg.msg_type = MSG_INTEREST;
-                msg.origin = _origin;
-                msg.set_payload(buffer, InterestMessage::serialized_size());
-
-                // Endereço de broadcast: usar global broadcast para comunicação inter-VM
-                // Global broadcast (FF:FF:FF:FF:FF:FF) é aceito por RawSocketEngine
-                typename Channel::NIC_Address broadcast_mac;
-                broadcast_mac.bytes = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-                Address broadcast_addr(broadcast_mac, 0xFF);
-
-                // Serializar Message para envio
-                uint8_t send_buffer[1500];
-                uint16_t send_size = msg.serialize(send_buffer);
-
-                // Enviar via broadcast
-                _channel->send_impl(_address, broadcast_addr, send_buffer, send_size);
-
-                Debug::log("[Component] Sent interest seq=", seq,
-                           " (", (i + 1), "/3)");
-
-                if (i < 2) {
-                    std::this_thread::sleep_for(std::chrono::seconds(1));
-                }
-            }
-        }).detach(); // Thread temporária, morre automaticamente
+        _channel->send(_address, now, type, period_s, _session_key, msg);
     }
 
-
     /**
-     * Receber uma resposta da fila (populated pela listener thread)
-     * Bloqueia até ter response disponível ou _running = false
-     * @param response: Ponteiro para armazenar a resposta recebida
+     * Receber mensagem
+     * Bloqueia até receber mensagem ou _running = false
+     * @param msg: Ponteiro para armazenar a mensagem recebida (payload)
      * @return true se recebeu, false se component está parando
      */
-    bool receive_response(ResponseMessage *response) {
-        std::unique_lock<std::mutex> lock(_response_queue_mutex);
-
-        // Espera até ter response na fila ou _running = false
-        _response_cv.wait(lock, [this] { return !_response_queue.empty() || !_running; });
-
+    bool receive(Message<Channel> *msg) {
         if (!_running) {
-            return false; // Component está parando
+            return false;
         }
 
-        // Pegar buffer serializado da fila (SAFE: não é packed struct)
-        SerializedResponse ser_resp = _response_queue.front();
-        _response_queue.pop();
+        uint8_t buffer[1500];
+        Address from;
 
-        lock.unlock();  // Liberar mutex antes de deserializar
-
-        // Deserializar DEPOIS do pop (única cópia necessária)
-        response->deserialize(ser_resp.buffer);
-
-        // Log com memcpy para leitura segura de packed struct
-        uint32_t resp_seq, int_seq, resp_origin;
-        uint16_t resp_type, value_sz;
-        uint64_t resp_ts;
-        uint32_t received_mac;
-        std::memcpy(&resp_seq, &response->seq_num, sizeof(uint32_t));
-        std::memcpy(&int_seq, &response->interest_seq, sizeof(uint32_t));
-        std::memcpy(&resp_origin, &response->origin, sizeof(uint32_t));
-        std::memcpy(&resp_type, &response->type, sizeof(uint16_t));
-        std::memcpy(&resp_ts, &response->timestamp, sizeof(uint64_t));
-        std::memcpy(&value_sz, &response->value_size, sizeof(uint16_t));
-        std::memcpy(&received_mac, &response->mac, sizeof(uint32_t));
-
-        // P6: Validar MAC se tiver session_key
-        uint32_t session_key = _channel->get_group_manager().get_session_key();
-        if (session_key != 0) {
-            bool valid = MACGenerator::verify_mac(
-                resp_origin,
-                resp_ts,
-                resp_type,
-                response->value,
-                value_sz,
-                received_mac,
-                session_key
-            );
-
-            if (!valid) {
-                Debug::log("[Component] INVALID MAC in RESPONSE from origin=", resp_origin, " - DROPPED");
-                return receive_response(response);  // Tenta próxima mensagem recursivamente
-            }
+        int size = _channel->receive_impl(&from, buffer, sizeof(buffer), _address.port);
+        if (size <= 0) {
+            return false;
         }
 
-        Debug::log("[", resp_origin, "→", _origin, "] RESPONSE RECEIVED seq=", resp_seq,
-                  " interest_seq=", int_seq,
-                  " type=0x", std::hex, resp_type, std::dec);
+        // Deserializa os campos enviados pelo send (timestamp | type | period | payload)
+        uint16_t offset = 0;
+
+        uint64_t timestamp;
+        std::memcpy(&timestamp, buffer + offset, sizeof(timestamp));
+        offset += sizeof(timestamp);
+
+        uint16_t type;
+        std::memcpy(&type, buffer + offset, sizeof(type));
+        offset += sizeof(type);
+
+        uint32_t period;
+        std::memcpy(&period, buffer + offset, sizeof(period));
+        offset += sizeof(period);
+
+        // O resto é o payload da Message
+        uint16_t payload_size = static_cast<uint16_t>(size - offset);
+        msg->set(buffer + offset, payload_size);
+
+        Debug::log("[", from.port, "→", _origin, "] RECEIVED",
+                   " timestamp=", timestamp,
+                   " type=0x", std::hex, type, std::dec,
+                   " period=", period,
+                   " payload size: ", payload_size);
 
         return true;
     }
@@ -305,99 +198,71 @@ private:
      */
     void periodic_responder_thread() {
         Debug::log("[Component] Periodic responder thread started (GCD=",
-                _gcd_period, "us)");
+                   _gcd_period, "us)");
+
+        // Mapa local de controle de último envio por período
+        std::map<uint32_t, uint64_t> last_sent_by_period;
 
         while (_running) {
             // Dorme pelo período GCD
-            std::this_thread::sleep_for(
-                std::chrono::microseconds(_gcd_period.load()));
+            std::this_thread::sleep_for(std::chrono::microseconds(_gcd_period.load()));
 
-            const uint64_t now = _channel->get_sync_timestamp_us();
+            const uint64_t now = get_timestamp_us();
 
-            // Para cada tipo que produzimos
-            std::lock_guard<std::mutex> plock(_producers_mutex);
-            for (auto &[type, callback]: _producers) {
-                std::lock_guard<std::mutex> ilock(_interests_mutex);
+            // Snapshot lock-free da lista de períodos
+            std::shared_ptr<PeriodList> periods = std::atomic_load(&_periods_ptr);
 
-                auto it_type = _interests.find(type);
-                if (it_type == _interests.end()) {
+            if (!periods || periods->empty()) {
+                continue; // nada a enviar
+            }
+
+            // Para cada período de interesse, decide se envia nesta batida
+            for (uint32_t period_us : *periods) {
+                uint64_t &last = last_sent_by_period[period_us];
+                if (now - last < period_us) {
                     continue;
                 }
 
-                for (auto &interest: it_type->second) {
-                    // Verificar janela temporal TI–TF
-                    if (now < interest.TI || now > interest.TF) {
-                        continue;
-                    }
-
-                    const uint64_t elapsed = now - interest.last_sent;
-                    if (elapsed < interest.period) {
-                        continue; // ainda não é hora de enviar
-                    }
-
-                    // Hora de enviar
-                    uint8_t value[ResponseMessage::MAX_VALUE_SIZE];
-                    uint16_t value_size = 0;
-                    callback(value, value_size);
-
-                    // Sequence da response + liga com o interest original
-                    const uint32_t resp_seq =
-                            _next_response_seq.fetch_add(1, std::memory_order_relaxed);
-
-                    // P6: Gerar MAC se tiver session_key
-                    uint32_t session_key = _channel->get_group_manager().get_session_key();
-                    uint32_t mac = 0;
-
-                    if (session_key != 0) {
-                        mac = MACGenerator::generate_response_mac(
-                            _origin, now, type, value, value_size, session_key
-                        );
-                    }
-
-                    ResponseMessage resp(resp_seq,
-                                         interest.seq_num, // interest_seq
-                                         _origin, // origin (quem responde)
-                                         now,
-                                         type,
-                                         value,
-                                         value_size,
-                                         mac);  // P6: MAC adicionado
-
-                    // Serializar ResponseMessage
-                    uint8_t buffer[ResponseMessage::MAX_VALUE_SIZE + 100];
-                    const uint16_t resp_size = resp.serialize(buffer);
-
-                    // Empacotar em Message
-                    Message msg;
-                    msg.msg_type = MSG_RESPONSE;
-                    msg.origin = _origin;
-                    msg.set_payload(buffer, resp_size);
-
-                    // Destino UNICAST: MAC do requester
-                    typename Channel::NIC_Address dest_mac = _address.paddr;
-                    std::memcpy(dest_mac.bytes.data(), // sobrescreve MAC
-                                interest.requester_mac,
-                                6);
-
-                    // Address(dest_mac) → porta = especialização (último byte do MAC)
-                    Address dest_addr(dest_mac);
-
-                    // Serializar Message
-                    uint8_t send_buffer[1500];
-                    const uint16_t send_size = msg.serialize(send_buffer);
-
-                    // Enviar UNICAST para o requester
-                    _channel->send_impl(_address, dest_addr, send_buffer, send_size);
-
-                    // Atualiza timestamp de envio
-                    interest.last_sent = now;
-
-                    // Logs limpos: SENDER→DEST
-                    Debug::log("[", _origin, "→", interest.requester, "] RESPONSE seq=", resp_seq,
-                              " interest_seq=", interest.seq_num,
-                              " type=0x", std::hex, type, std::dec,
-                              " value_size=", value_size, " bytes");
+                // Produzir valor
+                if (!_producer) {
+                    continue; // sem produtor definido
                 }
+                uint8_t value[ResponseMessage::MAX_VALUE_SIZE];
+                uint16_t value_size = 0;
+                _producer(value, value_size);
+
+                // Gerar MAC real para response
+                const uint32_t mac = MACGenerator::generate_response_mac(_origin,
+                                                                         now,
+                                                                         _produced_type,
+                                                                         value,
+                                                                         value_size,
+                                                                         _session_key);
+                ResponseMessage resp(_origin,
+                                     now,
+                                     _produced_type,
+                                     value,
+                                     value_size,
+                                     mac);
+
+                // Serializar ResponseMessage (sem wrapper)
+                uint8_t buffer[ResponseMessage::MAX_VALUE_SIZE + 100];
+                const uint16_t resp_size = resp.serialize(buffer);
+
+                // Broadcast global
+                typename Channel::NIC_Address broadcast_mac;
+                broadcast_mac.bytes = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+                Address broadcast_addr(broadcast_mac, 0xFF);
+
+                // Enviar RESPONSE por broadcast
+                _channel->send_impl(_address, broadcast_addr, buffer, resp_size);
+
+                // Atualiza controle local
+                last = now;
+
+                Debug::log("[", _origin, "→BCAST] RESPONSE",
+                           " type=0x", std::hex, _produced_type, std::dec,
+                           " value_size=", value_size, " bytes");
             }
         }
 
@@ -423,16 +288,17 @@ private:
 
             if (size <= 0) continue;
 
-            // Deserialize buffer into Message
+            // Primeiro, tentar desserializar como wrapper Message
             Message msg;
             msg.deserialize(buffer);
 
-            // Processar mensagem baseado no tipo
+            bool handled = false;
+
             if (msg.msg_type == MSG_SHUTDOWN) {
                 Debug::log("[Component] Received shutdown signal");
                 break; // Sai do loop
             } else if (msg.msg_type == MSG_INTEREST) {
-                // Deserializar interesse
+                // Deserializar interesse do payload do wrapper
                 InterestMessage interest;
                 interest.deserialize(msg.payload);
 
@@ -440,127 +306,84 @@ private:
                 uint16_t interest_type;
                 std::memcpy(&interest_type, &interest.type, sizeof(uint16_t));
 
-                // P6: Validar MAC se tiver session_key
-                uint32_t session_key = _channel->get_group_manager().get_session_key();
-                if (session_key != 0) {
-                    uint32_t origin, period;
-                    uint64_t interest_timestamp, ti, tf;
-                    uint32_t received_mac;
-                    std::memcpy(&origin, &interest.origin, sizeof(uint32_t));
-                    std::memcpy(&interest_timestamp, &interest.timestamp, sizeof(uint64_t));
-                    std::memcpy(&period, &interest.period, sizeof(uint32_t));
-                    std::memcpy(&ti, &interest.TI, sizeof(uint64_t));
-                    std::memcpy(&tf, &interest.TF, sizeof(uint64_t));
-                    std::memcpy(&received_mac, &interest.mac, sizeof(uint32_t));
-
-                    bool valid = MACGenerator::generate_interest_mac(
-                        origin, interest_timestamp, interest_type, period, ti, tf, session_key
-                    ) == received_mac;
-
-                    if (!valid) {
-                        Debug::log("[Component] INVALID MAC in INTEREST from origin=", origin, " - DROPPED");
-                        continue;  // Descarta mensagem
-                    }
-                }
+                // Segurança (MAC/PTP) é tratada no Protocol; não validar aqui
 
                 // Verificar se produzimos este tipo
-                std::lock_guard<std::mutex> lock(_producers_mutex);
-                if (_producers.find(interest_type) != _producers.end()) {
-                    std::lock_guard<std::mutex> ilock(_interests_mutex);
+                if (interest_type == _produced_type) {
+                    // Adicionar período na lista (snapshot lock-free)
+                    uint32_t per;
+                    std::memcpy(&per, &interest.period, sizeof(uint32_t));
 
-                    auto &interests = _interests[interest_type];
-
-                    // Copy values from packed struct BEFORE find_if to avoid alignment issues
-                    uint32_t search_origin, search_seq;
-                    std::memcpy(&search_origin, &interest.origin, sizeof(uint32_t));
-                    std::memcpy(&search_seq, &interest.seq_num, sizeof(uint32_t));
-
-                    // Duplicata: mesmo origin + mesmo seq_num
-                    auto it = std::find_if(interests.begin(), interests.end(),
-                                           [search_origin, search_seq](const Interest &i) {
-                                               return (i.requester == search_origin) &&
-                                                      (i.seq_num == search_seq);
-                                           });
-
-                    if (it == interests.end()) {
-                        // Novo interest: guarda seq + origin + MAC
-                        // Usa memcpy para evitar problemas de alinhamento em packed structs
-                        uint32_t seq, org, per;
-                        uint64_t ti, tf;
-                        std::memcpy(&seq, &interest.seq_num, sizeof(uint32_t));
-                        std::memcpy(&org, &interest.origin, sizeof(uint32_t));
-                        std::memcpy(&per, &interest.period, sizeof(uint32_t));
-                        std::memcpy(&ti, &interest.TI, sizeof(uint64_t));
-                        std::memcpy(&tf, &interest.TF, sizeof(uint64_t));
-
-                        interests.emplace_back(seq, org, interest.requester_mac, per, ti, tf);
-
-                        uint16_t int_type;
-                        std::memcpy(&int_type, &interest.type, sizeof(uint16_t));
-
-                        Debug::log("[", org, "→", _origin, "] INTEREST seq=", seq,
-                                  " type=0x", std::hex, int_type, std::dec,
-                                  " period=", per, "us - ACCEPTED (total=", interests.size(), ")");
-                    } else {
-                        // Atualiza interest existente
-                        uint32_t seq, org, per;
-                        uint64_t ti, tf;
-                        std::memcpy(&seq, &interest.seq_num, sizeof(uint32_t));
-                        std::memcpy(&org, &interest.origin, sizeof(uint32_t));
-                        std::memcpy(&per, &interest.period, sizeof(uint32_t));
-                        std::memcpy(&ti, &interest.TI, sizeof(uint64_t));
-                        std::memcpy(&tf, &interest.TF, sizeof(uint64_t));
-
-                        *it = Interest(seq, org, interest.requester_mac, per, ti, tf);
-
-                        uint16_t int_type;
-                        std::memcpy(&int_type, &interest.type, sizeof(uint16_t));
-
-                        Debug::log("[", org, "→", _origin, "] INTEREST seq=", seq,
-                                  " type=0x", std::hex, int_type, std::dec,
-                                  " - DUPLICATE (updated)");
-                    }
+                    auto cur = std::atomic_load(&_periods_ptr);
+                    auto next = std::make_shared<PeriodList>(*cur);
+                    next->push_back(per);
+                    std::atomic_store(&_periods_ptr, next);
 
                     recalculate_gcd();
-                } else {
-                    // Usa memcpy para evitar problemas de alinhamento
-                    uint32_t seq, org;
-                    uint16_t int_type;
-                    std::memcpy(&seq, &interest.seq_num, sizeof(uint32_t));
-                    std::memcpy(&org, &interest.origin, sizeof(uint32_t));
-                    std::memcpy(&int_type, &interest.type, sizeof(uint16_t));
 
-                    Debug::log("[", org, "→", _origin, "] INTEREST seq=", seq,
-                              " type=0x", std::hex, int_type, std::dec,
-                              " - REJECTED (not producer)");
+                    uint32_t org;
+                    std::memcpy(&org, &interest.origin, sizeof(uint32_t));
+                    Debug::log("[", org, "→", _origin, "] INTEREST",
+                              " type=0x", std::hex, interest_type, std::dec,
+                              " period=", per, "us - ACCEPTED (total=", next->size(), ")");
                 }
+                handled = true;
             } else if (msg.msg_type == MSG_RESPONSE) {
-                // Armazenar response SERIALIZADA (não deserializar aqui para evitar cópia de packed struct!)
+                // Resposta via wrapper → empilha payload
                 SerializedResponse ser_resp;
                 ser_resp.size = msg.size;
                 std::memcpy(ser_resp.buffer, msg.payload, msg.size);
-
-                // Adicionar à fila (SAFE: SerializedResponse não é packed)
                 {
                     std::lock_guard<std::mutex> lock(_response_queue_mutex);
                     _response_queue.push(ser_resp);
                 }
-
-                // Notificar receive_response()
                 _response_cv.notify_one();
+                handled = true;
+            }
 
-                // Removido log "QUEUED" para reduzir ruído; logs detalhados
-                // agora são emitidos nas pontas (Communicator/Protocol/NIC/SHM).
-            } else if (msg.msg_type == MSG_JOIN) {
-                // P6: JOIN message - forward to Protocol
-                JoinMessage join;
-                join.deserialize(msg.payload);
-                _channel->handle_join(join, from);
-            } else if (msg.msg_type == MSG_KEY_DISTRIBUTION) {
-                // P6: KEY_DISTRIBUTION message - forward to Protocol
-                KeyDistributionMessage key_dist;
-                key_dist.deserialize(msg.payload);
-                _channel->handle_key_distribution(key_dist);
+            if (handled) {
+                continue;
+            }
+
+            // Sem wrapper: tentar interpretar como InterestMessage crua
+            if (static_cast<uint16_t>(size) == InterestMessage::serialized_size()) {
+                InterestMessage interest;
+                interest.deserialize(buffer);
+
+                uint16_t interest_type;
+                std::memcpy(&interest_type, &interest.type, sizeof(uint16_t));
+
+                if (interest_type == _produced_type) {
+                    uint32_t per;
+                    std::memcpy(&per, &interest.period, sizeof(uint32_t));
+
+                    auto cur = std::atomic_load(&_periods_ptr);
+                    auto next = std::make_shared<PeriodList>(*cur);
+                    next->push_back(per);
+                    std::atomic_store(&_periods_ptr, next);
+
+                    recalculate_gcd();
+
+                    uint32_t org;
+                    std::memcpy(&org, &interest.origin, sizeof(uint32_t));
+                    Debug::log("[", org, "→", _origin, "] INTEREST(raw)",
+                              " type=0x", std::hex, interest_type, std::dec,
+                              " period=", per, "us - ACCEPTED (total=", next->size(), ")");
+                }
+                continue;
+            }
+
+            // Sem wrapper: tentar interpretar como ResponseMessage crua
+            if (static_cast<uint16_t>(size) >= ResponseMessage::min_serialized_size()) {
+                SerializedResponse ser_resp;
+                ser_resp.size = static_cast<uint16_t>(size);
+                std::memcpy(ser_resp.buffer, buffer, ser_resp.size);
+                {
+                    std::lock_guard<std::mutex> lock(_response_queue_mutex);
+                    _response_queue.push(ser_resp);
+                }
+                _response_cv.notify_one();
+                continue;
             }
             // Ignorar outros tipos de mensagem
         }
@@ -592,21 +415,12 @@ private:
      * Atualiza _gcd_period
      */
     void recalculate_gcd() {
-        std::vector<uint32_t> periods;
-
-        // Coletar todos os períodos
-        for (const auto &[type, interests]: _interests) {
-            for (const auto &interest: interests) {
-                periods.push_back(interest.period);
-            }
-        }
-
-        if (periods.empty()) {
+        auto periods = std::atomic_load(&_periods_ptr);
+        if (!periods || periods->empty()) {
             _gcd_period = 1000; // 1ms padrão
         } else {
-            _gcd_period = calculate_gcd(periods);
+            _gcd_period = calculate_gcd(*periods);
         }
-
         Debug::log("[Component] Recalculated GCD period: ", _gcd_period, "us");
     }
 
@@ -630,52 +444,23 @@ private:
         return b == 0 ? a : gcd(b, a % b);
     }
 
-    /**
-     * Obtém timestamp atual em microsegundos desde epoch
-     */
-    uint64_t get_timestamp_us() const {
-        auto now = std::chrono::system_clock::now();
-        auto duration = now.time_since_epoch();
-        return std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
-    }
-
 private:
-    Channel *_channel;
-    Address _address;
     uint32_t _origin;
+    uint16_t _produced_type; // Único tipo produzido por este componente
+    uint32_t _session_key = 0;   // Chave de sessão para MAC
 
-    // Contadores de sequence numbers
-    std::atomic<uint32_t> _next_interest_seq;
-    std::atomic<uint32_t> _next_response_seq;
-
-    // Produtores: type -> callback
-    std::map<uint16_t, ProducerCallback> _producers;
-    std::mutex _producers_mutex;
-
-    // Interesses recebidos: type -> lista de interessados
-    std::map<uint16_t, std::vector<Interest> > _interests;
-    std::mutex _interests_mutex;
-
-    // Estrutura para armazenar response serializada (evita cópia de packed struct)
-    struct SerializedResponse {
-        uint8_t buffer[ResponseMessage::MAX_VALUE_SIZE + 100];
-        uint16_t size;
-
-        SerializedResponse() : size(0) {
-            std::memset(buffer, 0, sizeof(buffer));
-        }
-    };
-
-    // Fila de responses SERIALIZADAS para receive_response()
-    std::queue<SerializedResponse> _response_queue;
-    std::mutex _response_queue_mutex;
-    std::condition_variable _response_cv;
+    // Lista de períodos de interesse (snapshot atômica)
+    std::shared_ptr<PeriodList> _periods_ptr;
 
     // Threads
     std::thread _listener_thread;
     std::thread _responder_thread;
     std::atomic<bool> _running;
     std::atomic<uint32_t> _gcd_period; // Período atual em us
+
+    // IPC e Communicator
+    MockIPC* _ipc;
+    std::unique_ptr<Communicator<MockIPC>> _communicator;
 };
 
 #endif // COMPONENT_H

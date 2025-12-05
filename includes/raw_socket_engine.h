@@ -27,7 +27,6 @@
 /**
  * Real raw socket engine for inter-VM communication
  * Uses SIGIO signal-driven I/O for efficient frame reception
- * Replaces MockRawEngine with actual Linux raw socket implementation
  */
 class RawSocketEngine
 {

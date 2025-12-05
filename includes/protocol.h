@@ -341,6 +341,12 @@ private:
      */
     void ipc_receiver_thread_func();
 
+    /**
+     * Network → IPC receiver thread (Gateway only)
+     * Consumes frames from NIC observer queue and writes payloads to ComponentIPCChannel
+     */
+    void network_to_ipc_thread_func();
+
     // ===================================================
     // P6: SECURITY AND GROUP MANAGEMENT PRIVATE METHODS
     // ===================================================
@@ -400,6 +406,7 @@ private:
     // IPC state and threads
     std::thread _ipc_receiver_thread;  // For Gateway: reads IPC and notifies observers
     std::atomic<bool> _ipc_running;    // Flag to control IPC thread
+    std::thread _net_to_ipc_thread;    // For Gateway: reads NIC and writes to IPC
 
     // P6: Group management state and threads
     GroupManager _group_manager;              // Group and security manager
@@ -418,6 +425,9 @@ void Protocol<NIC>::init_ipc()
 
     _ipc_running = true;
     _ipc_receiver_thread = std::thread(&Protocol::ipc_receiver_thread_func, this);
+
+    Debug::log("[Protocol::init_ipc] Starting Network→IPC thread");
+    _net_to_ipc_thread = std::thread(&Protocol::network_to_ipc_thread_func, this);
 }
 
 template <typename NIC>
@@ -427,8 +437,20 @@ void Protocol<NIC>::stop_ipc()
 
     _ipc_running = false;
 
+    // Acorda quem estiver bloqueado em ObserverBase::updated() (NIC queue)
+    // para permitir término imediato do thread Network→IPC
+    if (_nic) {
+        _nic->interrupt_observers(PROTOCOL_NUMBER);
+    } else {
+        NIC::interrupt(PROTOCOL_NUMBER);
+    }
+
     if (_ipc_receiver_thread.joinable()) {
         _ipc_receiver_thread.join();
+    }
+
+    if (_net_to_ipc_thread.joinable()) {
+        _net_to_ipc_thread.join();
     }
 }
 
@@ -447,15 +469,87 @@ void Protocol<NIC>::ipc_receiver_thread_func()
         if (bytes > 0 && _ipc_running) {
             Debug::log("[Protocol::ipc_receiver_thread_func] Received ", bytes, " bytes from port ", src_port, " to port ", dst_port);
 
-            // Messages from components are addressed to network (dst_port = 0xFF for broadcast)
-            // Forward to network via Protocol send
-            // TODO: Implementar envio via Protocol
-            // Por enquanto, apenas log
-            Debug::log("[Protocol::ipc_receiver_thread_func] Would forward to network (not implemented yet)");
+            // Encaminhar para a rede via Protocol::send_impl
+            // from: MAC local da NIC + src_port
+            NIC_Address self_mac = _nic ? _nic->address_impl() : NIC::address();
+            Address from(self_mac, static_cast<unsigned int>(src_port));
+
+            // to: Broadcast (FF:FF:FF:FF:FF:FF, porta=0xFF) ou unicast intra-VM (MAC local, porta específica)
+            Address to;
+            if (dst_port == 0xFF || dst_port == 255) {
+                NIC_Address broadcast_mac{{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}};
+                to = Address(broadcast_mac, 0xFF);
+            } else {
+                to = Address(self_mac, static_cast<unsigned int>(dst_port));
+            }
+
+            int sent = this->send_impl(from, to, buffer, static_cast<unsigned int>(bytes));
+            Debug::log("[Protocol::ipc_receiver_thread_func] Forwarded to network: ", sent, " bytes");
         }
     }
 
     Debug::log("[Protocol::ipc_receiver_thread_func] IPC receiver thread stopped");
+}
+
+template <typename NIC>
+void Protocol<NIC>::network_to_ipc_thread_func()
+{
+    Debug::log("[Protocol::network_to_ipc_thread_func] Network→IPC thread started");
+
+    while (_ipc_running) {
+        // Aguarda frame do NIC para este protocolo
+        BufferType* buf = ObserverBase::updated();
+        if (!buf) {
+            // Interrompido; pequena pausa para evitar busy-loop
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            continue;
+        }
+
+        NIC_Address src_mac, dst_mac;
+        std::uint8_t frame_payload[1500];
+
+        int frame_size = _nic ? _nic->receive_impl(buf, &src_mac, &dst_mac,
+                                                   frame_payload, sizeof(frame_payload))
+                              : NIC::receive(buf, &src_mac, &dst_mac,
+                                             frame_payload, sizeof(frame_payload));
+
+        if (_nic) _nic->free_impl(buf); else NIC::free(buf);
+
+        if (frame_size < static_cast<int>(sizeof(Header))) {
+            Debug::log("[Protocol::network_to_ipc_thread_func] Frame too small, ignoring");
+            continue;
+        }
+
+        // Extrai header do protocolo e payload
+        Header header;
+        std::memcpy(&header, frame_payload, sizeof(Header));
+
+        unsigned int payload_size = header.size;
+        unsigned int available = static_cast<unsigned int>(frame_size - sizeof(Header));
+        if (payload_size > available) {
+            payload_size = available; // Trunca se header inconsistente
+        }
+        if (payload_size > ComponentIPCChannel::MTU) {
+            payload_size = ComponentIPCChannel::MTU; // Garante MTU do IPC
+        }
+
+        // Encaminha para o ring IPC (dst_port 0xFF = broadcast)
+        int written = ComponentIPCChannel::write(
+            header.src_port,
+            header.dst_port,
+            frame_payload + sizeof(Header),
+            static_cast<uint16_t>(payload_size)
+        );
+
+        Debug::log("[Protocol::network_to_ipc_thread_func] Delivered to IPC dst_port=",
+                   static_cast<unsigned int>(header.dst_port),
+                   " bytes=", written);
+        if (payload_size > 0) {
+            Sniffer::log_message("Protocol RX→IPC", frame_payload + sizeof(Header), static_cast<uint16_t>(payload_size));
+        }
+    }
+
+    Debug::log("[Protocol::network_to_ipc_thread_func] Network→IPC thread stopped");
 }
 
 // ===================================================

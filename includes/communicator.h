@@ -1,457 +1,320 @@
-#pragma once
+#ifndef COMMUNICATOR_H
+#define COMMUNICATOR_H
 
+#include <cstdint>
 #include <cstring>
+#include <atomic>
+#include <queue>
+#include <mutex>
+#include <condition_variable>
+#include <thread>
 #include "debug.h"
-#include "message.h"
-#include "sniffer.h"
-#include "component_ipc_channel.h"
 
-// Communication End-Point (for client classes)
-// Fornece API de alto nível para aplicações usando Messages
-template <typename Channel>  // Channel = Protocol<NIC>
-class Communicator
-{
+/**
+ * Communicator - API única entre Component e IPC
+ *
+ * Responsabilidades:
+ * - Recebe mensagens do IPC via thread interna
+ * - Guarda em fila interna (Component pode demorar para processar)
+ * - Fornece send() para Component enviar mensagens
+ * - Fornece receive() para Component pegar mensagens da fila
+ *
+ * Template IPC pode ser:
+ * - MockIPC (para testes)
+ * - ComponentIPCChannel (para produção)
+ *
+ * Address = {MAC, Port}
+ * - MAC: identifica VM/veículo
+ * - Port: identifica Component (é o origin)
+ */
+template <typename IPC>
+class Communicator {
 public:
-    using Address = typename Channel::Address;
-    using NIC_Address = typename Channel::NIC_Address;
+    // =========================================================
+    // Tipos de Mensagem
+    // =========================================================
+    enum MsgType : uint8_t {
+        MSG_UNKNOWN      = 0x00,
+        MSG_INTEREST     = 0x01,
+        MSG_RESPONSE     = 0x02,
+        MSG_JOIN         = 0x03,
+        MSG_KEY_DIST     = 0x04,
+        MSG_PTP          = 0x05,
+        MSG_SHUTDOWN     = 0xFF
+    };
 
-private:
-    Channel* _channel;   // Ponteiro para Protocol instance específico
-    Address _address;    // Meu endereço completo (MAC + porta)
+    // =========================================================
+    // Tipos da IPC
+    // =========================================================
+    using Address = typename IPC::Address;
+    static constexpr unsigned int MTU = IPC::MTU;
 
-public:
-    // Construtor: registra este Communicator no endereço especificado
-    Communicator(Channel* channel, const Address& address)
-        : _channel(channel), _address(address)
-    {
-        Debug::log("[Communicator] Created at port ", _address.port);
-        // Protocol instance is already attached by constructor, ready to use
-    }
+    // =========================================================
+    // Estrutura de mensagem na fila interna
+    // =========================================================
+    struct QueuedMessage {
+        MsgType type;
+        Address from;           // De quem veio
+        uint64_t timestamp;
+        uint16_t payload_size;
+        uint8_t payload[MTU];
 
-    // Destructor: desregistra do Protocol
-    ~Communicator()
-    {
-        Debug::log("[Communicator] Destroyed from port ", _address.port);
-        // Protocol singleton permanece, não fazemos detach global
-    }
+        QueuedMessage() : type(MSG_UNKNOWN), timestamp(0), payload_size(0) {
+            std::memset(payload, 0, MTU);
+        }
+    };
 
-    // ===================================================
-    // SEND: Envia uma Message (sempre broadcast conforme PDF)
-    // ===================================================
-    bool send(const Message* message)
-    {
-        // Serializa a Message para buffer
-        uint8_t buffer[Message::MAX_PAYLOAD + 8];
-        uint16_t size = message->serialize(buffer);
+    // =========================================================
+    // Header das mensagens no wire
+    // =========================================================
+    struct Header {
+        uint8_t  msg_type;
+        uint64_t timestamp;
+    } __attribute__((packed));
 
-        // Cria endereço de broadcast (FF:FF:FF:FF:FF:FF) - porta = 0xFF = 255
-        NIC_Address broadcast_mac{{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}};
-        Address broadcast(broadcast_mac);  // porta = último byte = 0xFF = 255
+    static constexpr unsigned int HEADER_SIZE = sizeof(Header);
+    static constexpr unsigned int MAX_PAYLOAD = MTU - HEADER_SIZE;
 
-        Debug::log("[Communicator] SEND ", size, " bytes from port ", _address.port, " to broadcast");
-        Sniffer::log_message("Communicator SEND", buffer, size);
-
-        // Envia via Protocol instance passando nosso endereço como origem
-        int result = _channel->send_impl(_address, broadcast, buffer, size);
-
-        return (result > 0);
-    }
-
-    // ===================================================
-    // SEND com destino específico (para testes)
-    // ===================================================
-    bool send_to(const Address& dest, const Message* message)
-    {
-        uint8_t buffer[Message::MAX_PAYLOAD + 8];
-        uint16_t size = message->serialize(buffer);
-
-        Debug::log("[Communicator] SEND_TO ", size, " bytes from port ", _address.port, " to port ", dest.port);
-        Sniffer::log_message("Communicator SEND_TO", buffer, size);
-
-        int result = _channel->send_impl(_address, dest, buffer, size);
-        return (result > 0);
-    }
-
-    // ===================================================
-    // PTP: Get synchronized timestamp
-    // ===================================================
-    uint64_t get_sync_timestamp_us() const
-    {
-        return _channel->get_sync_timestamp_us();
-    }
-
-    // ===================================================
-    // P6: GROUP MANAGEMENT AND SECURITY
-    // ===================================================
+    // =========================================================
+    // Construtor / Destrutor
+    // =========================================================
 
     /**
-     * Get reference to GroupManager (for accessing session_key)
+     * Construtor
+     * @param ipc: Ponteiro para IPC
+     * @param address: Endereço deste Communicator {MAC, Port}
      */
-    auto& get_group_manager()
+    Communicator(IPC* ipc, const Address& address)
+        : _ipc(ipc)
+        , _address(address)
+        , _running(true)
     {
-        return _channel->get_group_manager();
+        Debug::log("[Communicator] Created mac=", format_mac(_address.mac),
+                   " port=", _address.port);
+
+        // Inicia thread que recebe do IPC
+        _receiver_thread = std::thread(&Communicator::receiver_loop, this);
     }
 
-    /**
-     * Handle JOIN message (forward to Protocol)
-     */
-    template<typename JoinMessage, typename Addr>
-    void handle_join(const JoinMessage& join_msg, const Addr& sender)
-    {
-        _channel->handle_join(join_msg, sender);
-    }
+    ~Communicator() {
+        Debug::log("[Communicator] Destroying...");
+        _running = false;
 
-    /**
-     * Handle KEY_DISTRIBUTION message (forward to Protocol)
-     */
-    template<typename KeyDistMessage>
-    void handle_key_distribution(const KeyDistMessage& key_msg)
-    {
-        _channel->handle_key_distribution(key_msg);
-    }
+        // Acorda thread se estiver bloqueada
+        _queue_cv.notify_all();
 
-    // ===================================================
-    // RECEIVE: Recebe uma Message (bloqueia até chegar)
-    // ===================================================
-    bool receive(Message* message)
-    {
-        // Buffer temporário para receber dados do Protocol
-        uint8_t buffer[Message::MAX_PAYLOAD + 8];
-        Address from;
-
-        Debug::log("[Communicator] RECEIVE waiting on port ", _address.port, "...");
-
-        // Chama Protocol instance receive() que já filtra por porta
-        // Este método bloqueia até chegar mensagem na porta especificada
-        int size = _channel->receive_impl(&from, buffer, sizeof(buffer), _address.port);
-
-        if (size > 0) {
-            // Deserializa buffer para Message
-            message->deserialize(buffer);
-
-            Debug::log("[Communicator] RECEIVE got ", size,
-                      " bytes from port ", from.port,
-                      " (origin=", message->origin, ")");
-            Sniffer::log_message("Communicator RECV", buffer, static_cast<uint16_t>(size));
-
-            return true;
+        // Espera thread terminar
+        if (_receiver_thread.joinable()) {
+            _receiver_thread.join();
         }
 
-        return false;
+        Debug::log("[Communicator] Destroyed");
     }
 
-    // ===================================================
-    // RECEIVE com timeout (não-bloqueante)
-    // ===================================================
-    bool try_receive(Message* message, int timeout_ms = 0)
-    {
-        // Por enquanto, apenas chama receive() normal
-        // TODO: Implementar timeout real usando condition_variable com timeout
-        return receive(message);
-    }
-
-    // ===================================================
-    // Wrappers compatíveis com Channel::send_impl/receive_impl
-    // Permitem usar Communicator como Channel em componentes existentes
-    // ===================================================
-    int send_impl(const Address& from, const Address& to, const void* data, unsigned int size)
-    {
-        return _channel->send_impl(from, to, data, size);
-    }
-
-    int receive_impl(Address* from, void* data, unsigned int size, unsigned int local_port)
-    {
-        return _channel->receive_impl(from, data, size, local_port);
-    }
-
-    // ===================================================
-    // Getters
-    // ===================================================
-    const Address& address() const { return _address; }
-    unsigned int port() const { return _address.port; }
-
-    // ===================================================
-    // IPC METHODS (Inter-Process Communication)
-    // For components running as separate processes (P3+)
-    // ===================================================
+    // =========================================================
+    // SEND - Envia mensagem via IPC
+    // =========================================================
 
     /**
-     * Initialize IPC (Gateway process only)
-     * Creates shared ring buffer
+     * Envia mensagem
+     * @param type: Tipo da mensagem
+     * @param to: Endereço destino {MAC, Port}
+     * @param payload: Dados (pode ser nullptr se size=0)
+     * @param payload_size: Tamanho do payload
+     * @return: true se enviou
      */
-    static void init_ipc()
-    {
-        ComponentIPCChannel::initialize();
-    }
+    bool send(MsgType type, const Address& to,
+              const void* payload, uint16_t payload_size) {
 
-    /**
-     * Attach to IPC (Component processes)
-     * Connects to existing shared ring buffer
-     */
-    static void attach_ipc()
-    {
-        ComponentIPCChannel::attach();
-    }
+        if (payload_size > MAX_PAYLOAD) {
+            Debug::log("[Communicator] ERROR: payload too large");
+            return false;
+        }
 
-    /**
-     * Send message via IPC to Gateway
-     * Used by components running as separate processes
-     *
-     * @param message Message to send
-     * @param dst_port Destination port (0xFF for broadcast to network)
-     * @return true if sent successfully
-     */
-    bool send_ipc(const Message* message, uint16_t dst_port = 0xFF)
-    {
-        // Serializa a Message para buffer
-        uint8_t buffer[Message::MAX_PAYLOAD + 8];
-        uint16_t size = message->serialize(buffer);
+        // Monta mensagem: Header + Payload
+        uint8_t buffer[MTU];
+        uint16_t offset = 0;
 
-        Debug::log("[Communicator::send_ipc] Sending ", size, " bytes from port ", _address.port, " to port ", dst_port);
+        // Header
+        Header hdr;
+        hdr.msg_type = static_cast<uint8_t>(type);
+        hdr.timestamp = _ipc->get_sync_timestamp_us();
 
-        // Escreve no ring IPC
-        int result = ComponentIPCChannel::write(
-            static_cast<uint16_t>(_address.port),  // src_port
-            dst_port,                               // dst_port
-            buffer,                                 // data
-            size                                    // size
-        );
+        std::memcpy(buffer + offset, &hdr, HEADER_SIZE);
+        offset += HEADER_SIZE;
+
+        // Payload
+        if (payload_size > 0 && payload != nullptr) {
+            std::memcpy(buffer + offset, payload, payload_size);
+            offset += payload_size;
+        }
+
+        // Envia via IPC
+        int result = _ipc->send_impl(_address, to, buffer, offset);
+
+        Debug::log("[Communicator] SEND type=", static_cast<int>(type),
+                   " to=", format_mac(to.mac), ":", to.port,
+                   " size=", offset);
 
         return (result > 0);
     }
 
+    // =========================================================
+    // RECEIVE - Pega mensagem da fila interna (bloqueia se vazia)
+    // =========================================================
+
     /**
-     * Receive message via IPC from Gateway
-     * Used by components running as separate processes
-     * BLOCKS until message for this port arrives
-     *
-     * @param message Output message
-     * @return true if received successfully
-     *
-     * NOTE: This implementation reads from shared ring and filters by dst_port.
-     * Messages not for this port are discarded (limitation of single ring architecture).
-     * For production, consider per-component queues or better filtering mechanism.
+     * Recebe mensagem da fila (bloqueia até ter mensagem)
+     * @param msg: Estrutura para receber a mensagem
+     * @return: true se recebeu, false se shutdown
      */
-    bool receive_ipc(Message* message)
-    {
-        uint16_t src_port, dst_port;
-        uint8_t buffer[ComponentIPCChannel::MTU];
+    bool receive(QueuedMessage* msg) {
+        std::unique_lock<std::mutex> lock(_queue_mutex);
 
-        Debug::log("[Communicator::receive_ipc] Waiting on port ", _address.port, "...");
+        // Espera ter mensagem ou shutdown
+        _queue_cv.wait(lock, [this] {
+            return !_queue.empty() || !_running;
+        });
 
-        // Read from ring - may need to filter
-        // TODO: This is inefficient if multiple Communicators are reading
-        // Better solution: Protocol writes to ring, Communicators have their own queues
-        while (true) {
-            int size = ComponentIPCChannel::read(&src_port, &dst_port, buffer, ComponentIPCChannel::MTU);
+        // Shutdown sem mensagens
+        if (!_running && _queue.empty()) {
+            return false;
+        }
 
-            if (size > 0) {
-                // Check if message is for us
-                if (dst_port == _address.port || dst_port == 0xFF) {
-                    // Message for us!
-                    message->deserialize(buffer);
+        // Pega da fila
+        *msg = _queue.front();
+        _queue.pop();
 
-                    Debug::log("[Communicator::receive_ipc] Received ", size,
-                              " bytes from port ", src_port,
-                              " (origin=", message->origin, ")");
+        Debug::log("[Communicator] RECV type=", static_cast<int>(msg->type),
+                   " from=", format_mac(msg->from.mac), ":", msg->from.port,
+                   " payload=", msg->payload_size);
 
-                    return true;
-                } else {
-                    // Not for us - message is lost (limitation of architecture)
-                    // In proper implementation, we'd have per-component queues
-                    Debug::log("[Communicator::receive_ipc] WARNING: Discarding message for port ", dst_port,
-                              " (we are port ", _address.port, ")");
-                    // Continue reading
-                }
+        return true;
+    }
+
+    /**
+     * Tenta receber sem bloquear
+     * @return: true se tinha mensagem
+     */
+    bool try_receive(QueuedMessage* msg) {
+        std::lock_guard<std::mutex> lock(_queue_mutex);
+
+        if (_queue.empty()) {
+            return false;
+        }
+
+        *msg = _queue.front();
+        _queue.pop();
+        return true;
+    }
+
+    /**
+     * Verifica se há mensagens na fila
+     */
+    bool has_messages() const {
+        std::lock_guard<std::mutex> lock(_queue_mutex);
+        return !_queue.empty();
+    }
+
+    // =========================================================
+    // Controle
+    // =========================================================
+
+    void shutdown() {
+        _running = false;
+        _queue_cv.notify_all();
+    }
+
+    bool is_running() const { return _running; }
+
+    const Address& address() const { return _address; }
+    uint16_t port() const { return _address.port; }
+
+    uint64_t get_sync_timestamp_us() const {
+        return _ipc->get_sync_timestamp_us();
+    }
+
+private:
+    // =========================================================
+    // Thread que recebe do IPC e coloca na fila
+    // =========================================================
+    void receiver_loop() {
+        Debug::log("[Communicator] Receiver thread started");
+
+        while (_running) {
+            uint8_t buffer[MTU];
+            Address from;
+
+            // Bloqueia no IPC
+            int size = _ipc->receive_impl(&from, buffer, MTU, _address.port);
+
+            if (size <= 0) {
+                if (!_running) break;
+                continue;
+            }
+
+            // Verifica tamanho mínimo
+            if (static_cast<unsigned int>(size) < HEADER_SIZE) {
+                Debug::log("[Communicator] Message too small, ignoring");
+                continue;
+            }
+
+            // Extrai header
+            Header hdr;
+            std::memcpy(&hdr, buffer, HEADER_SIZE);
+
+            // Monta QueuedMessage
+            QueuedMessage msg;
+            msg.type = static_cast<MsgType>(hdr.msg_type);
+            msg.from = from;
+            msg.timestamp = hdr.timestamp;
+            msg.payload_size = static_cast<uint16_t>(size - HEADER_SIZE);
+
+            if (msg.payload_size > 0) {
+                std::memcpy(msg.payload, buffer + HEADER_SIZE, msg.payload_size);
+            }
+
+            // Coloca na fila
+            {
+                std::lock_guard<std::mutex> lock(_queue_mutex);
+                _queue.push(msg);
+            }
+            _queue_cv.notify_one();
+
+            // Se shutdown, para
+            if (msg.type == MSG_SHUTDOWN) {
+                _running = false;
+                break;
             }
         }
 
-        return false;
+        Debug::log("[Communicator] Receiver thread stopped");
     }
 
-private:
-    // Communicator não precisa ser Observer porque o Protocol
-    // já faz a filtragem por porta e entrega diretamente via receive()
-};
+    // =========================================================
+    // Helper
+    // =========================================================
+    static std::string format_mac(const uint8_t* mac) {
+        char buf[18];
+        snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        return std::string(buf);
+    }
 
-// =======================================================
-// TEMPLATE SPECIALIZATION FOR IPCChannel
-// Uses Observer pattern for message routing
-// =======================================================
-#include "ipc_channel.h"
-#include "observer.h"
-
-template <>
-class Communicator<IPCChannel> : public Concurrent_Observer<IPCMessage, unsigned int>
-{
-public:
-    using Channel = IPCChannel;
-    using Address = typename Channel::Address;
-    using NIC_Address = typename Channel::NIC_Address;
-
-private:
-    Channel* _channel;
+    // =========================================================
+    // Membros
+    // =========================================================
+    IPC* _ipc;
     Address _address;
+    std::atomic<bool> _running;
 
-public:
-    // Construtor: registra este Communicator como Observer no IPCChannel
-    Communicator(Channel* channel, const Address& address)
-        : _channel(channel), _address(address)
-    {
-        Debug::log("[Communicator<IPCChannel>] Created at port ", _address.port);
+    // Fila de mensagens recebidas
+    std::queue<QueuedMessage> _queue;
+    mutable std::mutex _queue_mutex;
+    std::condition_variable _queue_cv;
 
-        // Start IPC reader thread if not already running
-        _channel->start_ipc_reader();
-
-        // Register as observer for our port
-        _channel->attach(this, _address.port);
-        Debug::log("[Communicator<IPCChannel>] Attached as observer for port ", _address.port);
-    }
-
-    // Destructor: desregistra do IPCChannel
-    ~Communicator()
-    {
-        Debug::log("[Communicator<IPCChannel>] Detaching from port ", _address.port);
-        _channel->detach(this, _address.port);
-        Debug::log("[Communicator<IPCChannel>] Destroyed from port ", _address.port);
-    }
-
-    // ===================================================
-    // SEND: Envia uma Message (sempre broadcast conforme PDF)
-    // ===================================================
-    bool send(const Message* message)
-    {
-        // Serializa a Message para buffer
-        uint8_t buffer[Message::MAX_PAYLOAD + 8];
-        uint16_t size = message->serialize(buffer);
-
-        // Cria endereço de broadcast (FF:FF:FF:FF:FF:FF) - porta = 0xFF = 255
-        NIC_Address broadcast_mac{{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}};
-        Address broadcast(broadcast_mac);  // porta = último byte = 0xFF = 255
-
-        Debug::log("[Communicator<IPCChannel>] SEND ", size, " bytes from port ", _address.port, " to broadcast");
-        Sniffer::log_message("Communicator<IPCChannel> SEND", buffer, size);
-
-        // Envia via IPCChannel
-        int result = _channel->send_impl(_address, broadcast, buffer, size);
-
-        return (result > 0);
-    }
-
-    // ===================================================
-    // SEND com destino específico
-    // ===================================================
-    bool send_to(const Address& dest, const Message* message)
-    {
-        uint8_t buffer[Message::MAX_PAYLOAD + 8];
-        uint16_t size = message->serialize(buffer);
-
-        Debug::log("[Communicator<IPCChannel>] SEND_TO ", size, " bytes from port ", _address.port, " to port ", dest.port);
-        Sniffer::log_message("Communicator<IPCChannel> SEND_TO", buffer, size);
-
-        int result = _channel->send_impl(_address, dest, buffer, size);
-        return (result > 0);
-    }
-
-    // ===================================================
-    // PTP: Get synchronized timestamp
-    // ===================================================
-    uint64_t get_sync_timestamp_us() const
-    {
-        return _channel->get_sync_timestamp_us();
-    }
-
-    // ===================================================
-    // RECEIVE: Usa Observer pattern (updated())
-    // ===================================================
-    bool receive(Message* message)
-    {
-        Debug::log("[Communicator<IPCChannel>] RECEIVE waiting on port ", _address.port, " via Observer...");
-
-        // Block until message arrives via Observer pattern
-        IPCMessage* ipc_msg = this->updated();
-
-        if (ipc_msg) {
-            // Deserialize buffer to Message
-            message->deserialize(ipc_msg->data);
-
-            Debug::log("[Communicator<IPCChannel>] RECEIVE got ", ipc_msg->size,
-                      " bytes from port ", ipc_msg->src_port,
-                      " (origin=", message->origin, ")");
-            Sniffer::log_message("Communicator<IPCChannel> RECV", ipc_msg->data, static_cast<uint16_t>(ipc_msg->size));
-
-            // Delete the message (allocated by Gateway on heap)
-            delete ipc_msg;
-
-            return true;
-        }
-
-        return false;
-    }
-
-    // ===================================================
-    // RECEIVE com timeout (não-bloqueante)
-    // ===================================================
-    bool try_receive(Message* message, int timeout_ms = 0)
-    {
-        // Por enquanto, apenas chama receive() normal
-        // TODO: Implementar timeout real
-        return receive(message);
-    }
-
-    // ===================================================
-    // Wrappers compatíveis com Channel::send_impl/receive_impl
-    // ===================================================
-    int send_impl(const Address& from, const Address& to, const void* data, unsigned int size)
-    {
-        return _channel->send_impl(from, to, data, size);
-    }
-
-    int receive_impl(Address* from, void* data, unsigned int size, unsigned int local_port)
-    {
-        // Use Observer pattern internally via receive()
-        // This maintains compatibility with old API while using new architecture
-
-        // Block until message arrives via Observer pattern
-        IPCMessage* ipc_msg = this->updated();
-
-        if (ipc_msg) {
-            // Copy data to output buffer
-            unsigned int copy_size = (ipc_msg->size < size) ? ipc_msg->size : size;
-            std::memcpy(data, ipc_msg->data, copy_size);
-
-            // Set source address
-            if (from) {
-                from->port = ipc_msg->src_port;
-            }
-
-            Debug::log("[Communicator<IPCChannel>] receive_impl got ", ipc_msg->size, " bytes from port ", ipc_msg->src_port);
-
-            // Delete the message (allocated by IPC reader thread)
-            delete ipc_msg;
-
-            return static_cast<int>(copy_size);
-        }
-
-        return -1;
-    }
-
-    // ===================================================
-    // Getters
-    // ===================================================
-    const Address& address() const { return _address; }
-    unsigned int port() const { return _address.port; }
-
-    // ===================================================
-    // IPC METHODS (for compatibility)
-    // ===================================================
-    static void init_ipc()
-    {
-        ComponentIPCChannel::initialize();
-    }
-
-    static void attach_ipc()
-    {
-        ComponentIPCChannel::attach();
-    }
+    // Thread que recebe do IPC
+    std::thread _receiver_thread;
 };
+
+#endif // COMMUNICATOR_H
