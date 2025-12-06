@@ -34,12 +34,10 @@ public:
     // Tipos de Mensagem
     // =========================================================
     enum MsgType : uint8_t {
-        MSG_UNKNOWN      = 0x00,
+        MSG_RESPONSE     = 0x00,
         MSG_INTEREST     = 0x01,
-        MSG_RESPONSE     = 0x02,
-        MSG_JOIN         = 0x03,
-        MSG_KEY_DIST     = 0x04,
-        MSG_PTP          = 0x05,
+        MSG_PTP          = 0x02,
+        MSG_KEYDIST      = 0x03,
         MSG_SHUTDOWN     = 0xFF
     };
 
@@ -56,10 +54,20 @@ public:
         MsgType type;
         Address from;           // De quem veio
         uint64_t timestamp;
+        uint16_t data_type;     // TEDS type code
+        uint32_t period;        // Período em us
+        uint32_t session_key;   // Chave de sessão
         uint16_t payload_size;
         uint8_t payload[MTU];
 
-        QueuedMessage() : type(MSG_UNKNOWN), timestamp(0), payload_size(0) {
+        QueuedMessage()
+            : type(MSG_RESPONSE)
+            , timestamp(0)
+            , data_type(0)
+            , period(0)
+            , session_key(0)
+            , payload_size(0)
+        {
             std::memset(payload, 0, MTU);
         }
     };
@@ -82,15 +90,20 @@ public:
     /**
      * Construtor
      * @param ipc: Ponteiro para IPC
-     * @param address: Endereço deste Communicator {MAC, Port}
+     * @param port: Port (origin) deste Communicator
+     * @param produced_type: Tipo de dado que o Component produz (aceita MSG_INTEREST)
+     * @param required_type: Tipo de dado que o Component quer (aceita MSG_RESPONSE)
      */
-    Communicator(IPC* ipc, const Address& address)
+    Communicator(IPC* ipc, uint16_t port, uint16_t produced_type, uint16_t required_type)
         : _ipc(ipc)
-        , _address(address)
+        , _port(port)
+        , _produced_type(produced_type)
+        , _required_type(required_type)
         , _running(true)
     {
-        Debug::log("[Communicator] Created mac=", format_mac(_address.mac),
-                   " port=", _address.port);
+        Debug::log("[Communicator] Created port=", _port,
+                   " produced=0x", std::hex, _produced_type,
+                   " required=0x", _required_type, std::dec);
 
         // Inicia thread que recebe do IPC
         _receiver_thread = std::thread(&Communicator::receiver_loop, this);
@@ -116,45 +129,72 @@ public:
     // =========================================================
 
     /**
-     * Envia mensagem
-     * @param type: Tipo da mensagem
-     * @param to: Endereço destino {MAC, Port}
-     * @param payload: Dados (pode ser nullptr se size=0)
-     * @param payload_size: Tamanho do payload
+     * Envia mensagem em broadcast
+     * @param origin: Port de origem (usado para construir Address)
+     * @param timestamp: Timestamp sincronizado
+     * @param msg_type: Tipo da mensagem (MsgType)
+     * @param data_type: Tipo de dado TEDS (uint16_t)
+     * @param period: Período em microsegundos
+     * @param session_key: Chave de sessão para MAC
+     * @param msg: Objeto Message com payload (deve ter data() e size())
      * @return: true se enviou
      */
-    bool send(MsgType type, const Address& to,
-              const void* payload, uint16_t payload_size) {
+    template<typename Msg>
+    bool send(uint16_t origin, uint64_t timestamp, MsgType msg_type,
+              uint16_t data_type, uint32_t period, uint32_t session_key,
+              const Msg& msg) {
 
-        if (payload_size > MAX_PAYLOAD) {
-            Debug::log("[Communicator] ERROR: payload too large");
-            return false;
-        }
+        // Monta mensagem no wire:
+        // Header: msg_type(1) + timestamp(8)
+        // Payload: data_type(2) + period(4) + session_key(4) + msg_payload(variável)
 
-        // Monta mensagem: Header + Payload
         uint8_t buffer[MTU];
         uint16_t offset = 0;
 
         // Header
         Header hdr;
-        hdr.msg_type = static_cast<uint8_t>(type);
-        hdr.timestamp = _ipc->get_sync_timestamp_us();
+        hdr.msg_type = static_cast<uint8_t>(msg_type);
+        hdr.timestamp = timestamp;
 
         std::memcpy(buffer + offset, &hdr, HEADER_SIZE);
         offset += HEADER_SIZE;
 
-        // Payload
-        if (payload_size > 0 && payload != nullptr) {
-            std::memcpy(buffer + offset, payload, payload_size);
-            offset += payload_size;
+        // data_type (2 bytes)
+        std::memcpy(buffer + offset, &data_type, sizeof(data_type));
+        offset += sizeof(data_type);
+
+        // period (4 bytes)
+        std::memcpy(buffer + offset, &period, sizeof(period));
+        offset += sizeof(period);
+
+        // session_key (4 bytes)
+        std::memcpy(buffer + offset, &session_key, sizeof(session_key));
+        offset += sizeof(session_key);
+
+        // msg payload
+        uint16_t msg_size = static_cast<uint16_t>(msg.size());
+        if (msg_size > 0 && msg.data() != nullptr) {
+            if (offset + msg_size > MTU) {
+                Debug::log("[Communicator] ERROR: message too large");
+                return false;
+            }
+            std::memcpy(buffer + offset, msg.data(), msg_size);
+            offset += msg_size;
         }
 
-        // Envia via IPC
-        int result = _ipc->send_impl(_address, to, buffer, offset);
+        // Constrói endereços: from = {MAC vazio, origin}, to = broadcast
+        Address from(nullptr, origin);
+        uint8_t bcast_mac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+        Address to(bcast_mac, 0xFFFF);
 
-        Debug::log("[Communicator] SEND type=", static_cast<int>(type),
-                   " to=", format_mac(to.mac), ":", to.port,
-                   " size=", offset);
+        // Envia via IPC
+        int result = _ipc->send_impl(from, to, buffer, offset);
+
+        Debug::log("[Communicator] SEND type=", static_cast<int>(msg_type),
+                   " data_type=0x", std::hex, data_type, std::dec,
+                   " period=", period, "us",
+                   " from port=", origin,
+                   " total=", offset, " bytes");
 
         return (result > 0);
     }
@@ -176,18 +216,14 @@ public:
             return !_queue.empty() || !_running;
         });
 
-        // Shutdown sem mensagens
-        if (!_running && _queue.empty()) {
+        // Shutdown - não processa mais mensagens
+        if (!_running) {
             return false;
         }
 
         // Pega da fila
         *msg = _queue.front();
         _queue.pop();
-
-        Debug::log("[Communicator] RECV type=", static_cast<int>(msg->type),
-                   " from=", format_mac(msg->from.mac), ":", msg->from.port,
-                   " payload=", msg->payload_size);
 
         return true;
     }
@@ -227,8 +263,7 @@ public:
 
     bool is_running() const { return _running; }
 
-    const Address& address() const { return _address; }
-    uint16_t port() const { return _address.port; }
+    uint16_t port() const { return _port; }
 
     uint64_t get_sync_timestamp_us() const {
         return _ipc->get_sync_timestamp_us();
@@ -241,12 +276,15 @@ private:
     void receiver_loop() {
         Debug::log("[Communicator] Receiver thread started");
 
+        // Tamanho mínimo: Header + data_type + period + session_key
+        constexpr unsigned int MIN_MSG_SIZE = HEADER_SIZE + sizeof(uint16_t) + sizeof(uint32_t) + sizeof(uint32_t);
+
         while (_running) {
             uint8_t buffer[MTU];
             Address from;
 
             // Bloqueia no IPC
-            int size = _ipc->receive_impl(&from, buffer, MTU, _address.port);
+            int size = _ipc->receive_impl(&from, buffer, MTU, _port);
 
             if (size <= 0) {
                 if (!_running) break;
@@ -254,8 +292,8 @@ private:
             }
 
             // Verifica tamanho mínimo
-            if (static_cast<unsigned int>(size) < HEADER_SIZE) {
-                Debug::log("[Communicator] Message too small, ignoring");
+            if (static_cast<unsigned int>(size) < MIN_MSG_SIZE) {
+                Debug::log("[Communicator] Message too small (", size, " < ", MIN_MSG_SIZE, "), ignoring");
                 continue;
             }
 
@@ -268,10 +306,55 @@ private:
             msg.type = static_cast<MsgType>(hdr.msg_type);
             msg.from = from;
             msg.timestamp = hdr.timestamp;
-            msg.payload_size = static_cast<uint16_t>(size - HEADER_SIZE);
 
+            // Extrai campos após o header
+            uint16_t offset = HEADER_SIZE;
+
+            // data_type (2 bytes)
+            std::memcpy(&msg.data_type, buffer + offset, sizeof(msg.data_type));
+            offset += sizeof(msg.data_type);
+
+            // period (4 bytes)
+            std::memcpy(&msg.period, buffer + offset, sizeof(msg.period));
+            offset += sizeof(msg.period);
+
+            // session_key (4 bytes)
+            std::memcpy(&msg.session_key, buffer + offset, sizeof(msg.session_key));
+            offset += sizeof(msg.session_key);
+
+            // Payload restante
+            msg.payload_size = static_cast<uint16_t>(size - offset);
             if (msg.payload_size > 0) {
-                std::memcpy(msg.payload, buffer + HEADER_SIZE, msg.payload_size);
+                std::memcpy(msg.payload, buffer + offset, msg.payload_size);
+            }
+
+            Debug::log("[Communicator] RECV type=", static_cast<int>(msg.type),
+                       " data_type=0x", std::hex, msg.data_type, std::dec,
+                       " period=", msg.period, "us",
+                       " from port=", from.port,
+                       " payload=", msg.payload_size, " bytes");
+
+            // Filtra mensagens por tipo
+            bool accept = false;
+            switch (msg.type) {
+                case MSG_KEYDIST:
+                case MSG_SHUTDOWN:
+                    accept = true;  // Sempre aceita controle
+                    break;
+                case MSG_INTEREST:
+                    accept = (msg.data_type == _produced_type);  // Interest no que produzimos
+                    break;
+                case MSG_RESPONSE:
+                    accept = (msg.data_type == _required_type);  // Response do que queremos
+                    break;
+                default:
+                    accept = true;  // Outros tipos (PTP, etc)
+                    break;
+            }
+
+            if (!accept) {
+                Debug::log("[Communicator] Filtered out: data_type=0x", std::hex, msg.data_type, std::dec);
+                continue;
             }
 
             // Coloca na fila
@@ -292,20 +375,12 @@ private:
     }
 
     // =========================================================
-    // Helper
-    // =========================================================
-    static std::string format_mac(const uint8_t* mac) {
-        char buf[18];
-        snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
-                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-        return std::string(buf);
-    }
-
-    // =========================================================
     // Membros
     // =========================================================
     IPC* _ipc;
-    Address _address;
+    uint16_t _port;
+    uint16_t _produced_type;   // Tipo que Component produz (filtra MSG_INTEREST)
+    uint16_t _required_type;   // Tipo que Component quer (filtra MSG_RESPONSE)
     std::atomic<bool> _running;
 
     // Fila de mensagens recebidas

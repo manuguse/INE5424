@@ -1,9 +1,11 @@
 #pragma once
 
-#include <iostream>
 #include <cstring>
-#include <atomic>
 #include <mutex>
+#include <thread>
+#include <atomic>
+#include <random>
+#include <chrono>
 
 #include "ethernet.h"
 #include "observer.h"  // Conditional_Data_Observer / Conditionally_Data_Observed
@@ -12,9 +14,12 @@
 #include "group_manager.h"  // P6: Para enum Quadrant
 
 // Buffer simples de Frame, como na API
+// P6: Inclui metadados de quadrante para notificar Protocol de mudanças
 template<typename T>
 struct Buffer {
     T data;
+    bool quadrant_changed{false};   // P6: true se quadrante mudou desde último buffer
+    Quadrant new_quadrant{QUADRANT_NONE};  // P6: Novo quadrante (se quadrant_changed)
 };
 
 // NIC com duas engines: RawEngine (remoto) e SharedEngine (local)
@@ -123,9 +128,9 @@ public:
     {
         // Pega MAC da interface de rede (via raw engine)
         _mac = _raw.get_network_mac();
-        std::cout << "[NIC] Initialized with MAC: " << mac_to_str(_mac)
-                  << " is_rsu=" << _is_rsu
-                  << " quadrant=" << quadrant_str(_current_quadrant) << std::endl;
+        Debug::log("[NIC] Initialized with MAC: ", mac_to_str(_mac),
+                   " is_rsu=", _is_rsu,
+                   " quadrant=", quadrant_str(_current_quadrant));
 
         // registra callbacks de RX nas engines
         _raw.set_rx_callback(
@@ -149,6 +154,9 @@ public:
 
     void close_impl()
     {
+        // P6: Stop quadrant rotation thread first
+        stop_quadrant_rotation();
+
         _raw.close();
         _shared.close();
     }
@@ -237,9 +245,6 @@ public:
 
         std::memcpy(data, f.payload, copy_len);
 
-        // std::cout << "[NIC] receive(Buffer*): decapsulated payload_size="
-        //           << copy_len << "\n";
-
         return static_cast<int>(copy_len);
     }
 
@@ -258,7 +263,7 @@ public:
         }
 
         // Avança tail (libera buffer)
-        _tail.store((_tail.load() + 1) % BUFFER_SIZE);
+        _tail = (_tail + 1) % BUFFER_SIZE;
     }
 
     const Address& address_impl() const { return _mac; }
@@ -291,6 +296,103 @@ public:
      */
     bool is_rsu() const {
         return _is_rsu;
+    }
+
+    /**
+     * P6: Start quadrant rotation thread
+     * Vehicle changes quadrant every 10 seconds (simulates movement)
+     * RSUs never rotate (they are fixed)
+     */
+    void start_quadrant_rotation() {
+        if (_is_rsu) {
+            Debug::log("[NIC] RSU does not rotate quadrants");
+            return;
+        }
+        if (_quadrant_thread_running.load()) {
+            Debug::log("[NIC] Quadrant rotation already running");
+            return;
+        }
+
+        _quadrant_rotation_enabled.store(true);
+        _quadrant_thread_running.store(true);
+        _quadrant_thread = std::thread(&NIC::quadrant_rotation_thread_func, this);
+        Debug::log("[NIC] Quadrant rotation thread started");
+    }
+
+    /**
+     * P6: Stop quadrant rotation thread
+     */
+    void stop_quadrant_rotation() {
+        if (!_quadrant_thread_running.load()) {
+            return;
+        }
+
+        _quadrant_thread_running.store(false);
+
+        if (_quadrant_thread.joinable()) {
+            _quadrant_thread.join();
+        }
+        Debug::log("[NIC] Quadrant rotation thread stopped");
+    }
+
+    /**
+     * P6: Enable or disable quadrant rotation
+     * When disabled, quadrant stays fixed at current value
+     * @param enabled true to enable, false to disable
+     */
+    void enable_quadrant_rotation(bool enabled) {
+        _quadrant_rotation_enabled.store(enabled);
+        Debug::log("[NIC] Quadrant rotation ", enabled ? "enabled" : "disabled");
+    }
+
+    /**
+     * P6: Check if quadrant rotation is enabled
+     */
+    bool is_quadrant_rotation_enabled() const {
+        return _quadrant_rotation_enabled.load();
+    }
+
+private:
+    /**
+     * P6: Quadrant rotation thread function
+     * Changes quadrant randomly every 10 seconds
+     */
+    void quadrant_rotation_thread_func() {
+        Debug::log("[NIC] Quadrant rotation thread running");
+
+        std::random_device rd;
+        std::mt19937 gen(rd());
+        std::uniform_int_distribution<int> dist(1, 4);  // Quadrants 1-4
+
+        while (_quadrant_thread_running.load()) {
+            // Sleep for 10 seconds (in small increments to allow clean shutdown)
+            for (int i = 0; i < 100 && _quadrant_thread_running.load(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+
+            if (!_quadrant_thread_running.load()) break;
+
+            // Check if rotation is enabled
+            if (!_quadrant_rotation_enabled.load()) {
+                continue;
+            }
+
+            // Choose new random quadrant (different from current)
+            Quadrant new_quad;
+            do {
+                new_quad = static_cast<Quadrant>(dist(gen));
+            } while (new_quad == _current_quadrant);
+
+            Debug::log("[NIC] Quadrant rotation: ", quadrant_str(_current_quadrant),
+                       " -> ", quadrant_str(new_quad));
+
+            // Update quadrant and signal change
+            _current_quadrant = new_quad;
+            _pending_new_quadrant = new_quad;
+            _quadrant_change_pending.store(true);
+        }
+
+        Debug::log("[NIC] Quadrant rotation thread stopped");
     }
 
 private:
@@ -336,7 +438,6 @@ private:
     // callbacks de RX vindos das engines
     void on_frame_from_shared(const Frame& frame)
     {
-        // std::cout << "[NIC] on_frame_from_shared: NIC=" << this << " MAC=" << mac_to_str(_mac) << std::endl;
         dispatch_frame(frame, /*from_shared=*/true);
     }
 
@@ -365,6 +466,26 @@ private:
             return;  // Não é para esta NIC
         }
 
+        // P6: Filtro de quadrante
+        // Extrai quadrante do header do Protocol (offset 8 no payload: após src_port, dst_port, size, checksum)
+        // Só filtra se NIC está em um quadrante válido (não QUADRANT_NONE)
+        if (_current_quadrant != QUADRANT_NONE && frame.payload_size >= 10) {
+            uint8_t frame_quadrant = frame.payload[8];  // offset do campo quadrant no Protocol::Header
+
+            // Aceita se:
+            // - Frame é de quadrante NONE (broadcast/não filtrado)
+            // - Frame é do mesmo quadrante
+            // - Destino é broadcast (já aceito acima, mas reforça)
+            if (frame_quadrant != QUADRANT_NONE &&
+                frame_quadrant != static_cast<uint8_t>(_current_quadrant) &&
+                !is_broadcast(Ethernet::from_bytes(frame.dst))) {
+                Debug::log("[NIC] Frame DROPPED: quadrant mismatch (frame=",
+                           quadrant_str(static_cast<Quadrant>(frame_quadrant)),
+                           " != NIC=", quadrant_str(_current_quadrant), ")");
+                return;  // Drop frame from different quadrant
+            }
+        }
+
         Debug::log("[NIC] Frame accepted -> passing to Protocol");
 
         // Usa ring buffer para frames recebidos também
@@ -375,15 +496,24 @@ private:
 
         buf->data = frame;
 
+        // P6: Verifica se há mudança de quadrante pendente e notifica via metadata
+        if (_quadrant_change_pending.exchange(false)) {
+            buf->quadrant_changed = true;
+            buf->new_quadrant = _pending_new_quadrant;
+            Debug::log("[NIC] Quadrant change notification attached to buffer: ",
+                       quadrant_str(buf->new_quadrant));
+        } else {
+            buf->quadrant_changed = false;
+            buf->new_quadrant = QUADRANT_NONE;
+        }
+
         // notifica todos os observers interessados nesse protocolo
         Debug::log("[NIC] Notifying protocol 0x", std::hex, frame.ethertype, std::dec);
         if (!ObservedBase::notify(frame.ethertype, buf)) {
             Debug::log("[NIC] No observer for protocol 0x", std::hex, frame.ethertype, std::dec);
             // ninguém ouviu -> libera buffer de volta pro ring
             free(buf);
-        } // else {
-            // std::cout << "[NIC] Protocol notified successfully" << std::endl;
-        // }
+        }
     }
 
     // -------------------------------------
@@ -393,19 +523,17 @@ private:
     {
         std::lock_guard<std::mutex> lock(_ring_mutex);
 
-        uint32_t current_head = _head.load();
-        uint32_t next_head = (current_head + 1) % BUFFER_SIZE;
+        uint32_t next_head = (_head + 1) % BUFFER_SIZE;
 
         // Verifica se ring está cheio
-        if (next_head == _tail.load()) {
+        if (next_head == _tail) {
             return nullptr;  // Ring full
         }
 
-        BufferType* buf = &_buffer_ring[current_head];
+        BufferType* buf = &_buffer_ring[_head];
 
         // Avança head
-        _head.store(next_head);
-
+        _head = next_head;
 
         return buf;
     }
@@ -415,13 +543,20 @@ private:
     RawEngine&   _raw;
     SharedEngine&_shared;
 
-    // Ring Buffer management
+    // Ring Buffer management (protected by _ring_mutex)
     BufferType _buffer_ring[BUFFER_SIZE];
-    std::atomic<uint32_t> _head;
-    std::atomic<uint32_t> _tail;
+    uint32_t _head;
+    uint32_t _tail;
     std::mutex _ring_mutex;
 
     // P6: Quadrant and RSU state
     bool _is_rsu;                    // true if this is an RSU (Road Side Unit - fixed leader)
     Quadrant _current_quadrant;      // Current quadrant (1-4), or QUADRANT_NONE (0)
+
+    // P6: Quadrant rotation thread
+    std::thread _quadrant_thread;
+    std::atomic<bool> _quadrant_thread_running{false};
+    std::atomic<bool> _quadrant_rotation_enabled{false};  // Flag para desabilitar rotação
+    std::atomic<bool> _quadrant_change_pending{false};    // Flag para sinalizar mudança ao Protocol
+    Quadrant _pending_new_quadrant{QUADRANT_NONE};        // Novo quadrante pendente
 };

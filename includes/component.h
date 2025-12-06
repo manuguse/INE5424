@@ -9,14 +9,15 @@
 #include <chrono>
 #include <random>
 #include <memory>
+#include <functional>
 #include "debug.h"
 #include "message.h"
-#include "mock_ipc.h"
+#include "ipc.h"
 #include "communicator.h"
 
-// Períodos padrão (em segundos) para facilitar GCD
+// Períodos padrão (em segundos)
 namespace Period {
-    // Conjunto único recomendado (P4): D1=4s, D2=6s, D3=8s, D4=9s
+
     const uint32_t D1 = 4;  // segundos
     const uint32_t D2 = 6;  // segundos
     const uint32_t D3 = 8;  // segundos
@@ -46,33 +47,29 @@ namespace DataType {
  * - Produz um único tipo de dado (definido no construtor)
  * - declare_interest(type, period): tipos que quer receber
  */
-template<typename Channel>
+template <typename Channel>
 class Component {
 public:
 
     /**
      * Construtor
-     * @param channel: Camada de comunicação (Protocol)
-     * @param address: Endereço deste componente
-     * @param origin: Identificador único deste componente
+     * @param origin: Identificador único deste componente (port)
      * @param produced_type: Tipo único de dado que este componente PRODUZ
-     * @param ipc: Ponteiro para MockIPC (será substituído pela IPC real depois)
+     * @param required_type: Tipo único de dado que este componente QUER
+     * @param ipc: Ponteiro para IPC
      */
-    Component(Channel *channel, Address address, uint32_t origin, uint16_t produced_type, MockIPC* ipc)
-        : _channel(channel)
-          , _address(address)
-          , _origin(origin)
-          , _produced_type(produced_type)
-          , _running(true)
-          , _gcd_period(0)
-          , _periods_ptr(std::make_shared<PeriodList>())
-          , _ipc(ipc)
+    Component(uint16_t origin, uint16_t produced_type, uint16_t required_type, IPC* ipc)
+        : _origin(origin)
+        , _produced_type(produced_type)
+        , _required_type(required_type)
+        , _ipc(ipc)
     {
-        Debug::log("[Component] Initialized with origin=", _origin);
+        Debug::log("[Component] Initialized with origin=", _origin,
+                   " produced=0x", std::hex, _produced_type,
+                   " required=0x", _required_type, std::dec);
 
-        // Criar Communicator com _origin e ponteiro para IPC
-        MockIPC::Address comm_address(_origin, _address.port);
-        _communicator = std::make_unique<Communicator<MockIPC>>(_ipc, comm_address);
+        // Criar Communicator com origin e tipos para filtragem
+        _communicator = std::make_unique<Communicator<IPC>>(_ipc, _origin, _produced_type, _required_type);
         Debug::log("[Component] Communicator created for origin=", _origin);
 
         // Iniciar listener thread (sempre ativa, ouve todas as mensagens)
@@ -86,11 +83,8 @@ public:
         Debug::log("[Component] Shutting down origin=", _origin);
         _running = false;
 
-        // Enviar poison message para acordar listener thread
+        // Enviar shutdown para acordar listener thread
         send_shutdown_message();
-
-        // Notificar receive_response() para sair
-        _response_cv.notify_all();
 
         if (_listener_thread.joinable()) {
             _listener_thread.join();
@@ -101,340 +95,301 @@ public:
         }
     }
 
+    enum MsgType : uint8_t {
+        MSG_RESPONSE     = 0x00,
+        MSG_INTEREST     = 0x01,
+        MSG_PTP          = 0x02,
+        MSG_KEYDIST      = 0x03,
+        MSG_SHUTDOWN     = 0xFF
+    };
+
     /**
-     * Declarar interesse em receber um tipo de dado
-     * Envia interest UMA vez (broadcast)
-     * @param type: Tipo de dado desejado
-     * @param period_s: Período desejado em SEGUNDOS (convertido para us ao enviar)
+     * Declarar interesse em receber dados do tipo requerido
+     * Envia interest (broadcast) e registra período para reenvio após KEYDIST
+     * @param period_s: Período desejado em SEGUNDOS
      */
-    void declare_interest(uint16_t type, uint32_t period_s) {
+    void declare_interest(uint32_t period_s) {
+        const uint64_t now = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
 
-        const uint64_t now = get_timestamp_us();
+        // Converte segundos para microssegundos
+        const uint32_t period_us = period_s * 1000000;
 
-        // Tratamos period_s como microssegundos (compatível com testes)
-        const uint32_t period_us = period_s;
+        // Registrar período para reenvio após KEYDIST
+        _declared_period_us.store(period_us);
 
+        // Cria Message com dado aleatório
+        uint32_t random_value = static_cast<uint32_t>(now & 0xFFFFFFFF);
         Message<Channel> msg;
-        std::random_device rd;
-        std::mt19937 gen(rd());
-        std::uniform_int_distribution<int> len_dist(8, 64);
-        std::uniform_int_distribution<int> byte_dist(0, 255);
-        int msg_len = len_dist(gen);
-        std::vector<uint8_t> payload(static_cast<size_t>(msg_len));
-        for (int i = 0; i < msg_len; ++i) payload[static_cast<size_t>(i)] = static_cast<uint8_t>(byte_dist(gen));
-        std::memcpy(msg.data(), payload.data(), payload.size());
-        msg.autosize(static_cast<unsigned int>(payload.size()));
+        msg.set(&random_value, sizeof(random_value));
 
         Debug::log("[", _origin, "→BCAST] INTEREST",
                    " timestamp=", now,
-                   " type=0x", std::hex, type, std::dec,
-                   " period=", period_s,
-                   " payload size: ", payload.size());
+                   " type=0x", std::hex, _required_type, std::dec,
+                   " period=", period_us, "us");
 
-        _channel->send(_address, now, type, period_s, _session_key, msg);
+        _communicator->send(_origin, now, MSG_INTEREST, _required_type, period_us, _session_key, msg);
     }
 
     /**
-     * Receber mensagem
-     * Bloqueia até receber mensagem ou _running = false
-     * @param msg: Ponteiro para armazenar a mensagem recebida (payload)
-     * @return true se recebeu, false se component está parando
+     * Enviar resposta com dados aleatórios
      */
-    bool receive(Message<Channel> *msg) {
-        if (!_running) {
-            return false;
-        }
+    void send_response() {
+        const uint64_t now = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
 
-        uint8_t buffer[1500];
-        Address from;
+        // Gera dado aleatório
+        uint32_t random_value = static_cast<uint32_t>(now & 0xFFFFFFFF);
 
-        int size = _channel->receive_impl(&from, buffer, sizeof(buffer), _address.port);
-        if (size <= 0) {
-            return false;
-        }
+        // Cria Message com o valor
+        Message<Channel> msg;
+        msg.set(&random_value, sizeof(random_value));
 
-        // Deserializa os campos enviados pelo send (timestamp | type | period | payload)
-        uint16_t offset = 0;
+        Debug::log("[", _origin, "→BCAST] RESPONSE",
+                   " timestamp=", now,
+                   " type=0x", std::hex, _produced_type, std::dec,
+                   " size=", msg.size(), " bytes");
 
-        uint64_t timestamp;
-        std::memcpy(&timestamp, buffer + offset, sizeof(timestamp));
-        offset += sizeof(timestamp);
+        _communicator->send(_origin, now, MSG_RESPONSE, _produced_type, 0, _session_key, msg);
+    }
 
-        uint16_t type;
-        std::memcpy(&type, buffer + offset, sizeof(type));
-        offset += sizeof(type);
+    /**
+     * Processa uma mensagem RESPONSE recebida
+     * Faz logs detalhados e descarta os dados
+     * Chamado pelo listener_thread quando recebe MSG_RESPONSE
+     *
+     * @param msg: Mensagem recebida do Communicator
+     * @return true se processou com sucesso
+     */
+    bool receive(const typename Communicator<IPC>::QueuedMessage& msg) {
+        const uint64_t now = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        const uint64_t latency = now - msg.timestamp;
 
-        uint32_t period;
-        std::memcpy(&period, buffer + offset, sizeof(period));
-        offset += sizeof(period);
+        Debug::log("========== RESPONSE RECEIVED ==========");
+        Debug::log("  Receiver (this):    origin=", _origin);
+        Debug::log("  Sender:             port=", msg.from.port);
+        Debug::log("  Timestamp (msg):    ", msg.timestamp, " us");
+        Debug::log("  Timestamp (now):    ", now, " us");
+        Debug::log("  Latency:            ", latency, " us");
+        Debug::log("  Data type:          0x", std::hex, msg.data_type, std::dec);
+        Debug::log("  Session key:        ", msg.session_key);
+        Debug::log("  Payload size:       ", msg.payload_size, " bytes");
+        Debug::log("========================================");
 
-        // O resto é o payload da Message
-        uint16_t payload_size = static_cast<uint16_t>(size - offset);
-        msg->set(buffer + offset, payload_size);
-
-        Debug::log("[", from.port, "→", _origin, "] RECEIVED",
-                   " timestamp=", timestamp,
-                   " type=0x", std::hex, type, std::dec,
-                   " period=", period,
-                   " payload size: ", payload_size);
-
+        // Dados descartados propositalmente
         return true;
     }
 
 private:
-    /**
-     * Helper: formata MAC como string XX:XX:XX:XX:XX:XX
-     */
-    static std::string format_mac(const uint8_t* mac) {
-        char buf[18];
-        snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
-                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-        return std::string(buf);
-    }
 
     /**
      * Thread que envia respostas periódicas
-     * Acorda a cada GCD e verifica para quem deve enviar resposta
+     * Acorda a cada GCD e envia RESPONSE se há interesses registrados
+     *
+     * Responsabilidades:
+     * 1. Verificar flag _resend_interests e reenviar se necessário
+     * 2. Chamar expire_old_interests() para remover interesses expirados
+     * 3. Enviar RESPONSE a cada GCD (se há interesses)
      */
     void periodic_responder_thread() {
         Debug::log("[Component] Periodic responder thread started (GCD=",
-                   _gcd_period, "us)");
-
-        // Mapa local de controle de último envio por período
-        std::map<uint32_t, uint64_t> last_sent_by_period;
+                   _gcd_period.load(), "us)");
 
         while (_running) {
             // Dorme pelo período GCD
-            std::this_thread::sleep_for(std::chrono::microseconds(_gcd_period.load()));
+            uint32_t sleep_time = _gcd_period.load();
+            if (sleep_time == 0) sleep_time = 1000000; // 1s padrão
+            std::this_thread::sleep_for(std::chrono::microseconds(sleep_time));
 
-            const uint64_t now = get_timestamp_us();
+            if (!_running) break;
 
-            // Snapshot lock-free da lista de períodos
-            std::shared_ptr<PeriodList> periods = std::atomic_load(&_periods_ptr);
+            const uint64_t now = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
 
-            if (!periods || periods->empty()) {
-                continue; // nada a enviar
+            // 1. Verificar se precisa reenviar interesse (após KEYDIST)
+            if (_resend_interests.exchange(false)) {
+                resend_interest();
             }
 
-            // Para cada período de interesse, decide se envia nesta batida
-            for (uint32_t period_us : *periods) {
-                uint64_t &last = last_sent_by_period[period_us];
-                if (now - last < period_us) {
-                    continue;
-                }
+            // 2. Expirar interesses antigos (10 segundos)
+            expire_old_interests(now);
 
-                // Produzir valor
-                if (!_producer) {
-                    continue; // sem produtor definido
-                }
-                uint8_t value[ResponseMessage::MAX_VALUE_SIZE];
-                uint16_t value_size = 0;
-                _producer(value, value_size);
-
-                // Gerar MAC real para response
-                const uint32_t mac = MACGenerator::generate_response_mac(_origin,
-                                                                         now,
-                                                                         _produced_type,
-                                                                         value,
-                                                                         value_size,
-                                                                         _session_key);
-                ResponseMessage resp(_origin,
-                                     now,
-                                     _produced_type,
-                                     value,
-                                     value_size,
-                                     mac);
-
-                // Serializar ResponseMessage (sem wrapper)
-                uint8_t buffer[ResponseMessage::MAX_VALUE_SIZE + 100];
-                const uint16_t resp_size = resp.serialize(buffer);
-
-                // Broadcast global
-                typename Channel::NIC_Address broadcast_mac;
-                broadcast_mac.bytes = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-                Address broadcast_addr(broadcast_mac, 0xFF);
-
-                // Enviar RESPONSE por broadcast
-                _channel->send_impl(_address, broadcast_addr, buffer, resp_size);
-
-                // Atualiza controle local
-                last = now;
-
-                Debug::log("[", _origin, "→BCAST] RESPONSE",
-                           " type=0x", std::hex, _produced_type, std::dec,
-                           " value_size=", value_size, " bytes");
+            // 3. Verificar se há interesses registrados
+            bool has_interests = false;
+            {
+                std::lock_guard<std::mutex> lock(_interest_mutex);
+                has_interests = !_interest_records.empty();
             }
+
+            if (!has_interests) {
+                continue; // ninguém interessado no que produzimos
+            }
+
+            // 4. Enviar RESPONSE a cada GCD
+            send_response();
         }
 
         Debug::log("[Component] Periodic responder thread stopped");
     }
 
+    /**
+     * Reenvia o interesse declarado com período aleatório
+     * Chamado após receber KEYDIST com nova session_key
+     */
+    void resend_interest() {
+        // Se não declarou interesse (period == 0), não faz nada
+        if (_declared_period_us.load() == 0) {
+            return;
+        }
+
+        // Escolhe período aleatório dentre os valores de Period
+        static const uint32_t periods[] = { Period::D1, Period::D2, Period::D3, Period::D4 };
+        uint32_t period_s = periods[std::rand() % 4];
+
+        Debug::log("[Component] Resending interest after KEYDIST: type=0x",
+                   std::hex, _required_type, std::dec, " period=", period_s, "s");
+
+        declare_interest(period_s);
+    }
+
 
     /**
-     * Thread que escuta TODAS as mensagens (interests + responses)
-     * - MSG_INTEREST → registra (detecta duplicatas)
-     * - MSG_RESPONSE → adiciona à fila
-     * - MSG_SHUTDOWN → sai
+     * Thread que escuta mensagens do Communicator e processa
+     * - MSG_SHUTDOWN → para as threads
+     * - MSG_KEYDIST  → atualiza session_key, sinaliza reenvio de interests
+     * - MSG_INTEREST → registra período (se for pro nosso data_type)
+     * - MSG_RESPONSE → chama receive() para processar (log e descarta dados)
      */
     void listener_thread() {
-        Debug::log("[Component] Listener thread started");
+        Debug::log("[Component] Listener thread started for origin=", _origin);
 
         while (_running) {
-            uint8_t buffer[1500]; // Receive into raw buffer
-            Address from;
-
-            // Bloquear até receber mensagem (SEM timeout - acorda com poison message)
-            int size = _channel->receive_impl(&from, buffer, sizeof(buffer), _address.port);
-
-            if (size <= 0) continue;
-
-            // Primeiro, tentar desserializar como wrapper Message
-            Message msg;
-            msg.deserialize(buffer);
-
-            bool handled = false;
-
-            if (msg.msg_type == MSG_SHUTDOWN) {
-                Debug::log("[Component] Received shutdown signal");
-                break; // Sai do loop
-            } else if (msg.msg_type == MSG_INTEREST) {
-                // Deserializar interesse do payload do wrapper
-                InterestMessage interest;
-                interest.deserialize(msg.payload);
-
-                // Copy type from packed struct BEFORE using it
-                uint16_t interest_type;
-                std::memcpy(&interest_type, &interest.type, sizeof(uint16_t));
-
-                // Segurança (MAC/PTP) é tratada no Protocol; não validar aqui
-
-                // Verificar se produzimos este tipo
-                if (interest_type == _produced_type) {
-                    // Adicionar período na lista (snapshot lock-free)
-                    uint32_t per;
-                    std::memcpy(&per, &interest.period, sizeof(uint32_t));
-
-                    auto cur = std::atomic_load(&_periods_ptr);
-                    auto next = std::make_shared<PeriodList>(*cur);
-                    next->push_back(per);
-                    std::atomic_store(&_periods_ptr, next);
-
-                    recalculate_gcd();
-
-                    uint32_t org;
-                    std::memcpy(&org, &interest.origin, sizeof(uint32_t));
-                    Debug::log("[", org, "→", _origin, "] INTEREST",
-                              " type=0x", std::hex, interest_type, std::dec,
-                              " period=", per, "us - ACCEPTED (total=", next->size(), ")");
-                }
-                handled = true;
-            } else if (msg.msg_type == MSG_RESPONSE) {
-                // Resposta via wrapper → empilha payload
-                SerializedResponse ser_resp;
-                ser_resp.size = msg.size;
-                std::memcpy(ser_resp.buffer, msg.payload, msg.size);
-                {
-                    std::lock_guard<std::mutex> lock(_response_queue_mutex);
-                    _response_queue.push(ser_resp);
-                }
-                _response_cv.notify_one();
-                handled = true;
-            }
-
-            if (handled) {
+            // Recebe mensagem do Communicator
+            typename Communicator<IPC>::QueuedMessage qmsg;
+            if (!_communicator->receive(&qmsg)) {
+                if (!_running) break;
                 continue;
             }
 
-            // Sem wrapper: tentar interpretar como InterestMessage crua
-            if (static_cast<uint16_t>(size) == InterestMessage::serialized_size()) {
-                InterestMessage interest;
-                interest.deserialize(buffer);
+            // 1. SHUTDOWN - para tudo
+            if (qmsg.type == Communicator<IPC>::MSG_SHUTDOWN) {
+                Debug::log("[Component] Received SHUTDOWN signal");
+                _running = false;
+                break;
+            }
 
-                uint16_t interest_type;
-                std::memcpy(&interest_type, &interest.type, sizeof(uint16_t));
+            // 2. KEYDIST - atualiza session_key e sinaliza reenvio de interests
+            if (qmsg.type == Communicator<IPC>::MSG_KEYDIST) {
+                uint32_t old_key = _session_key.load();
+                _session_key.store(qmsg.session_key);
+                _resend_interests.store(true);
 
-                if (interest_type == _produced_type) {
-                    uint32_t per;
-                    std::memcpy(&per, &interest.period, sizeof(uint32_t));
+                Debug::log("[Component] KEYDIST: session_key ",
+                           old_key, " → ", qmsg.session_key);
+                continue;
+            }
 
-                    auto cur = std::atomic_load(&_periods_ptr);
-                    auto next = std::make_shared<PeriodList>(*cur);
-                    next->push_back(per);
-                    std::atomic_store(&_periods_ptr, next);
+            // 3. Verificação de MAC (session_key)
+            //    Se não bate, descarta a mensagem
+            if (qmsg.session_key != _session_key.load()) {
+                Debug::log("[Component] Discarding message: session_key mismatch (",
+                           qmsg.session_key, " != ", _session_key.load(), ")");
+                continue;
+            }
 
-                    recalculate_gcd();
+            // 4. INTEREST para o tipo que produzimos
+            if (qmsg.type == Communicator<IPC>::MSG_INTEREST) {
+                if (qmsg.data_type == _produced_type) {
+                    register_interest(qmsg.period, qmsg.timestamp);
 
-                    uint32_t org;
-                    std::memcpy(&org, &interest.origin, sizeof(uint32_t));
-                    Debug::log("[", org, "→", _origin, "] INTEREST(raw)",
-                              " type=0x", std::hex, interest_type, std::dec,
-                              " period=", per, "us - ACCEPTED (total=", next->size(), ")");
+                    Debug::log("[", qmsg.from.port, "→", _origin, "] INTEREST",
+                               " data_type=0x", std::hex, qmsg.data_type, std::dec,
+                               " period=", qmsg.period, "us - ACCEPTED");
                 }
                 continue;
             }
 
-            // Sem wrapper: tentar interpretar como ResponseMessage crua
-            if (static_cast<uint16_t>(size) >= ResponseMessage::min_serialized_size()) {
-                SerializedResponse ser_resp;
-                ser_resp.size = static_cast<uint16_t>(size);
-                std::memcpy(ser_resp.buffer, buffer, ser_resp.size);
-                {
-                    std::lock_guard<std::mutex> lock(_response_queue_mutex);
-                    _response_queue.push(ser_resp);
-                }
-                _response_cv.notify_one();
+            // 5. RESPONSE - processa diretamente via receive()
+            if (qmsg.type == Communicator<IPC>::MSG_RESPONSE) {
+                receive(qmsg);
                 continue;
             }
-            // Ignorar outros tipos de mensagem
+
         }
 
         Debug::log("[Component] Listener thread stopped");
     }
 
     /**
-     * Envia mensagem de shutdown para si mesmo
-     * Usado para acordar listener thread no destructor
+     * Registra um interesse recebido (atualiza ou adiciona)
+     */
+    void register_interest(uint32_t period, uint64_t timestamp) {
+        std::lock_guard<std::mutex> lock(_interest_mutex);
+
+        // Procura se já existe esse período
+        for (auto& record : _interest_records) {
+            if (record.period == period) {
+                record.last_interest_ts = timestamp;
+                return;
+            }
+        }
+
+        // Novo período
+        InterestRecord record;
+        record.period = period;
+        record.last_interest_ts = timestamp;
+        _interest_records.push_back(record);
+
+        // Recalcula GCD
+        recalculate_gcd_locked();
+    }
+
+    /**
+     * Remove interesses expirados (envelhecimento)
+     * Chamado pela thread de envio antes de enviar respostas
+     */
+    void expire_old_interests(uint64_t now) {
+        std::lock_guard<std::mutex> lock(_interest_mutex);
+
+        auto it = _interest_records.begin();
+        while (it != _interest_records.end()) {
+            if (now - it->last_interest_ts > INTEREST_TIMEOUT_US) {
+                Debug::log("[Component] Interest expired: period=", it->period, "us");
+                it = _interest_records.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        // Recalcula GCD se mudou
+        recalculate_gcd_locked();
+    }
+
+    /**
+     * Recalcula GCD (versão que assume lock já adquirido)
+     */
+    void recalculate_gcd_locked() {
+        if (_interest_records.empty()) {
+            _gcd_period.store(1000000);  // 1s padrão quando sem interesses
+            return;
+        }
+
+        uint32_t result = _interest_records[0].period;
+        for (size_t i = 1; i < _interest_records.size(); i++) {
+            result = gcd(result, _interest_records[i].period);
+        }
+        _gcd_period.store(result);
+
+        Debug::log("[Component] GCD recalculated: ", result, "us");
+    }
+
+    /**
+     * Envia mensagem de shutdown para acordar o Communicator
      */
     void send_shutdown_message() {
-        Message msg;
-        msg.msg_type = MSG_SHUTDOWN;
-        msg.origin = _origin;
-        msg.size = 0;
-
-        uint8_t buffer[64];
-        uint16_t size = msg.serialize(buffer);
-
-        Debug::log("[Component] Sending shutdown message to self");
-
-        // Enviar para si mesmo
-        _channel->send_impl(_address, _address, buffer, size);
-    }
-
-    /**
-     * Recalcula o GCD de todos os períodos de interesse
-     * Atualiza _gcd_period
-     */
-    void recalculate_gcd() {
-        auto periods = std::atomic_load(&_periods_ptr);
-        if (!periods || periods->empty()) {
-            _gcd_period = 1000; // 1ms padrão
-        } else {
-            _gcd_period = calculate_gcd(*periods);
-        }
-        Debug::log("[Component] Recalculated GCD period: ", _gcd_period, "us");
-    }
-
-    /**
-     * Calcula o GCD (Greatest Common Divisor) de um vetor de valores
-     */
-    uint32_t calculate_gcd(const std::vector<uint32_t> &values) const {
-        if (values.empty()) return 1000;
-
-        uint32_t result = values[0];
-        for (size_t i = 1; i < values.size(); i++) {
-            result = gcd(result, values[i]);
-        }
-        return result;
+        Debug::log("[Component] Sending shutdown message");
+        _communicator->shutdown();
     }
 
     /**
@@ -445,22 +400,49 @@ private:
     }
 
 private:
-    uint32_t _origin;
-    uint16_t _produced_type; // Único tipo produzido por este componente
-    uint32_t _session_key = 0;   // Chave de sessão para MAC
+    // =========================================================
+    // Constantes
+    // =========================================================
+    static constexpr uint64_t INTEREST_TIMEOUT_US = 10000000; // 10 segundos
 
-    // Lista de períodos de interesse (snapshot atômica)
-    std::shared_ptr<PeriodList> _periods_ptr;
+    // =========================================================
+    // Identificação
+    // =========================================================
+    uint16_t _origin;
+    uint16_t _produced_type;        // Único tipo produzido por este componente
+    uint16_t _required_type;        // Único tipo requerido por este componente
+    std::atomic<uint32_t> _session_key{0};  // Chave de sessão para MAC
 
-    // Threads
+    // =========================================================
+    // Controle de Interesses Recebidos (para envio de respostas)
+    // Registra períodos pedidos por outros Components
+    // =========================================================
+    struct InterestRecord {
+        uint32_t period;            // Período em us
+        uint64_t last_interest_ts;  // Último timestamp de interest recebido
+    };
+    std::vector<InterestRecord> _interest_records;
+    std::mutex _interest_mutex;
+
+    // =========================================================
+    // Período declarado (para reenvio após KEYDIST)
+    // =========================================================
+    std::atomic<uint32_t> _declared_period_us{0};   // Período em us (0 = não declarou)
+
+    // =========================================================
+    // Threads e controle
+    // =========================================================
     std::thread _listener_thread;
     std::thread _responder_thread;
-    std::atomic<bool> _running;
-    std::atomic<uint32_t> _gcd_period; // Período atual em us
+    std::atomic<bool> _running{true};
+    std::atomic<bool> _resend_interests{false};  // Sinaliza reenvio de interests
+    std::atomic<uint32_t> _gcd_period{1000000};     // Período GCD em us, 1s por padrão
 
+    // =========================================================
     // IPC e Communicator
-    MockIPC* _ipc;
-    std::unique_ptr<Communicator<MockIPC>> _communicator;
+    // =========================================================
+    IPC* _ipc;
+    std::unique_ptr<Communicator<IPC>> _communicator;
 };
 
 #endif // COMPONENT_H

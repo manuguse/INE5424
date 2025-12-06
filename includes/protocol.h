@@ -14,7 +14,7 @@
 #include <iomanip>
 #include "observer.h"
 #include "ptp_message.h"
-#include "component_ipc_channel.h"
+#include "ipc.h"
 #include "sniffer.h"
 #include "group_manager.h"           // P6: Group management
 #include "join_message.h"            // P6: JOIN message
@@ -69,11 +69,13 @@ public:
         std::uint16_t dst_port;     // Destination virtual port
         std::uint16_t size;         // Payload size
         std::uint16_t checksum;     // Simple checksum (optional)
+        std::uint8_t  quadrant;     // P6: Sender's quadrant (1-4, or 0=NONE)
+        std::uint8_t  reserved;     // Padding for alignment
 
-        Header() : src_port(0), dst_port(0), size(0), checksum(0) {}
+        Header() : src_port(0), dst_port(0), size(0), checksum(0), quadrant(0), reserved(0) {}
 
-        Header(std::uint16_t sp, std::uint16_t dp, std::uint16_t sz)
-            : src_port(sp), dst_port(dp), size(sz), checksum(0) {}
+        Header(std::uint16_t sp, std::uint16_t dp, std::uint16_t sz, std::uint8_t quad = 0)
+            : src_port(sp), dst_port(dp), size(sz), checksum(0), quadrant(quad), reserved(0) {}
     } __attribute__((packed));
 
     // ===================================================
@@ -221,7 +223,7 @@ public:
 
     /**
      * Initialize IPC receiver thread (Gateway only)
-     * Reads messages from ComponentIPCChannel and notifies observers by port
+     * Reads messages from IPC ring buffer and forwards to network
      */
     void init_ipc();
 
@@ -337,13 +339,13 @@ private:
 
     /**
      * IPC receiver thread function (Gateway only)
-     * Reads from ComponentIPCChannel and notifies observers by port
+     * Reads from IPC ring buffer (Components→Gateway) and forwards to network
      */
     void ipc_receiver_thread_func();
 
     /**
      * Network → IPC receiver thread (Gateway only)
-     * Consumes frames from NIC observer queue and writes payloads to ComponentIPCChannel
+     * Consumes frames from NIC observer queue and writes to IPC (Gateway→Components)
      */
     void network_to_ipc_thread_func();
 
@@ -421,6 +423,11 @@ private:
 template <typename NIC>
 void Protocol<NIC>::init_ipc()
 {
+    Debug::log("[Protocol::init_ipc] Initializing IPC shared memory");
+
+    // Inicializa IPC (cria shared memory e eventfds)
+    IPC::initialize();
+
     Debug::log("[Protocol::init_ipc] Starting IPC receiver thread");
 
     _ipc_running = true;
@@ -452,6 +459,9 @@ void Protocol<NIC>::stop_ipc()
     if (_net_to_ipc_thread.joinable()) {
         _net_to_ipc_thread.join();
     }
+
+    // Limpa IPC (remove shared memory)
+    IPC::cleanup();
 }
 
 template <typename NIC>
@@ -461,10 +471,10 @@ void Protocol<NIC>::ipc_receiver_thread_func()
 
     while (_ipc_running) {
         uint16_t src_port, dst_port;
-        uint8_t buffer[ComponentIPCChannel::MTU];
+        uint8_t buffer[IPC::MTU];
 
-        // Bloqueia até mensagem chegar (SEM POLLING!)
-        int bytes = ComponentIPCChannel::read(&src_port, &dst_port, buffer, ComponentIPCChannel::MTU);
+        // Bloqueia até mensagem chegar (via ring buffer Components→Gateway)
+        int bytes = IPC::gateway_receive(&src_port, &dst_port, buffer, IPC::MTU);
 
         if (bytes > 0 && _ipc_running) {
             Debug::log("[Protocol::ipc_receiver_thread_func] Received ", bytes, " bytes from port ", src_port, " to port ", dst_port);
@@ -476,7 +486,7 @@ void Protocol<NIC>::ipc_receiver_thread_func()
 
             // to: Broadcast (FF:FF:FF:FF:FF:FF, porta=0xFF) ou unicast intra-VM (MAC local, porta específica)
             Address to;
-            if (dst_port == 0xFF || dst_port == 255) {
+            if (dst_port == 0xFF || dst_port == 255 || dst_port == 0xFFFF) {
                 NIC_Address broadcast_mac{{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}};
                 to = Address(broadcast_mac, 0xFF);
             } else {
@@ -529,16 +539,16 @@ void Protocol<NIC>::network_to_ipc_thread_func()
         if (payload_size > available) {
             payload_size = available; // Trunca se header inconsistente
         }
-        if (payload_size > ComponentIPCChannel::MTU) {
-            payload_size = ComponentIPCChannel::MTU; // Garante MTU do IPC
+        if (payload_size > IPC::MTU) {
+            payload_size = IPC::MTU; // Garante MTU do IPC
         }
 
-        // Encaminha para o ring IPC (dst_port 0xFF = broadcast)
-        int written = ComponentIPCChannel::write(
+        // Encaminha para o ring IPC Gateway→Components (dst_port 0xFFFF = broadcast)
+        int written = IPC::gateway_send(
             header.src_port,
             header.dst_port,
             frame_payload + sizeof(Header),
-            static_cast<uint16_t>(payload_size)
+            payload_size
         );
 
         Debug::log("[Protocol::network_to_ipc_thread_func] Delivered to IPC dst_port=",
@@ -566,9 +576,12 @@ int Protocol<NIC>::send_impl(const Address& from, const Address& to, const void*
     }
 
     // Monta header do protocolo com portas virtuais - usa porta do from
+    // P6: Obtém quadrante da NIC
+    std::uint8_t my_quadrant = _nic ? _nic->get_quadrant() : NIC::instance().get_quadrant();
     Header header(static_cast<std::uint16_t>(from.port),
                  static_cast<std::uint16_t>(to.port),
-                 static_cast<std::uint16_t>(size));
+                 static_cast<std::uint16_t>(size),
+                 my_quadrant);
 
     // Calcula checksum simples (soma dos bytes)
     header.checksum = calculate_checksum(&header, data, size);
