@@ -149,8 +149,8 @@ public:
             std::memcpy(payload + sizeof(Header), data, size);
         }
 
-        Debug::log("[Protocol] SEND src_port=", header.src_port,
-                " dst_port=", header.dst_port, " size=", size);
+        Debug::log("[Protocol] SEND src_port=", static_cast<uint16_t>(header.src_port),
+                " dst_port=", static_cast<uint16_t>(header.dst_port), " size=", size);
 
         int sent = _nic->send(from.paddr, to.paddr, PROTOCOL_NUMBER, payload, total_size);
         Debug::log("[Protocol] SEND result bytes=", sent);
@@ -463,7 +463,7 @@ private:
                     if (_is_synced.load() && _has_group.load()) {
                         if (payload_size > IPC::MTU) payload_size = IPC::MTU;
                         IPC::gateway_send(header.src_port, header.dst_port, payload, payload_size, msg_type);
-                        Debug::log("[Protocol] Forwarded to IPC dst_port=", header.dst_port);
+                        Debug::log("[Protocol] Forwarded to IPC dst_port=", static_cast<uint16_t>(header.dst_port));
                     } else {
                         Debug::log("[Protocol] Blocked (not synced/in group)");
                     }
@@ -560,7 +560,7 @@ private:
 
                     if (_rsu) {
                         Quadrant sender_quad = static_cast<Quadrant>(header.quadrant);
-                        _rsu->add_member(src_mac.bytes, sender_quad, now);
+                        _rsu->add_member(src_mac.bytes.data(), sender_quad, now);
                         rsu_send_keydist(src_mac);
                     }
                     break;
@@ -569,7 +569,7 @@ private:
                 case MSG_RESPONSE:
                 case MSG_INTEREST:
                     if (_rsu) {
-                        _rsu->update_member(src_mac.bytes, now);
+                        _rsu->update_member(src_mac.bytes.data(), now);
                     }
                     Debug::log("[Protocol/RSU] Received data msg_type=", static_cast<int>(msg_type));
                     break;

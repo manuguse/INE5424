@@ -124,7 +124,10 @@ test_inter_vm_multicast: $(QEMU_TESTS)/test_inter_vm_multicast.cpp $(SOURCES)
 test_qemu_inter_vm: $(QEMU_TESTS)/test_qemu_inter_vm.cpp $(SOURCES)
 	$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_qemu: test_qemu_real test_inter_vm_multicast test_qemu_inter_vm
+test_rawsocket_reception: $(QEMU_TESTS)/test_rawsocket_reception.cpp
+	$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS)
+
+test_qemu: test_qemu_real test_inter_vm_multicast test_qemu_inter_vm test_rawsocket_reception
 
 # Run all tests
 test_all: all
@@ -365,7 +368,7 @@ rawsocket: test_qemu_inter_vm
 					-kernel $(KERNEL) \
 				-initrd temp_vm_builds/vm$$vm_id.cpio \
 				-append "$(KERNEL_APPEND)" \
-				-netdev socket,id=net$$vm_id,mcast=230.0.0.1:1234 \
+				-netdev socket,id=net$$vm_id,mcast=230.0.0.1:1234,localaddr=127.0.0.1 \
 				-device virtio-net-pci,netdev=net$$vm_id,mac=52:54:00:12:34:1$$vm_id \
 				-object memory-backend-ram,id=ram$$vm_id,size=1024M,share=on \
 				-numa node,memdev=ram$$vm_id \
@@ -477,7 +480,7 @@ pubsub_intra:
 		-append "$(KERNEL_APPEND)" \
 		-object memory-backend-ram,id=ram1,size=1024M,share=on \
 		-numa node,memdev=ram1 \
-		-netdev socket,id=lan0,mcast=230.0.0.1:1234 \
+		-netdev socket,id=lan0,mcast=230.0.0.1:1234,localaddr=127.0.0.1 \
 		-device virtio-net-device,netdev=lan0,mac=52:54:00:12:34:00 \
 		-virtfs local,path=logs,mount_tag=hostlogs,security_model=none,id=host0 \
 		-monitor none \
@@ -605,7 +608,7 @@ pubsub_inter:
 				-kernel $(KERNEL) \
 				-initrd temp_vm_builds/vm$$vm_id.cpio \
 				-append "$(KERNEL_APPEND)" \
-				-netdev socket,id=net$$vm_id,mcast=230.0.0.1:1234 \
+				-netdev socket,id=net$$vm_id,mcast=230.0.0.1:1234,localaddr=127.0.0.1 \
 				-device virtio-net-device,netdev=net$$vm_id,mac=52:54:00:12:34:1$$vm_id \
 				-object memory-backend-ram,id=ram$$vm_id,size=1024M,share=on \
 				-numa node,memdev=ram$$vm_id \
@@ -761,7 +764,7 @@ pubsub_inter_ptp:
 					-kernel $(KERNEL) \
 				-initrd temp_vm_builds/vm$$vm_id.cpio \
 				-append "$(KERNEL_APPEND)" \
-				-netdev socket,id=net$$vm_id,mcast=230.0.0.1:1234 \
+				-netdev socket,id=net$$vm_id,mcast=230.0.0.1:1234,localaddr=127.0.0.1 \
 				-device virtio-net-pci,netdev=net$$vm_id,mac=52:54:00:12:34:1$$vm_id \
 				-object memory-backend-ram,id=ram$$vm_id,size=1024M,share=on \
 				-numa node,memdev=ram$$vm_id \
@@ -813,6 +816,62 @@ pubsub_inter_ptp:
 	@echo "   Inter-VM PTP Pub/Sub test completed!"
 	@echo "   Clock synchronization + Ethernet comm"
 	@echo "========================================="
+
+# Test RawSocket reception with 2 VMs
+test_rx: test_rawsocket_reception
+	@echo "========================================="
+	@echo "   RAWSOCKET RECEPTION TEST"
+	@echo "   2 VMs testing raw socket reception"
+	@echo "========================================="
+	@mkdir -p logs/test_rx temp_vm_builds
+	@echo "Cross-compiling test..."
+	@$(CXX) $(CXXFLAGS) -static -o temp_rx_test $(QEMU_TESTS)/test_rawsocket_reception.cpp $(LDFLAGS)
+	@echo "Creating initramfs..."
+	@if [ ! -d initramfs_base ]; then \
+		mkdir -p initramfs_base && cd initramfs_base && cpio -i < ../initramfs.cpio >/dev/null 2>&1; \
+		mkdir -p usr/bin; \
+	fi
+	@cp temp_rx_test initramfs_base/usr/bin/
+	@cd initramfs_base && find . | cpio -o -H newc > ../temp_vm_builds/base.cpio 2>/dev/null
+	@for vm_id in 0 1; do \
+		dir=temp_vm_builds/overlay_vm$$vm_id; \
+		mkdir -p $$dir; \
+		echo '#!/bin/sh' > $$dir/init; \
+		echo 'export VM_ID='$$vm_id >> $$dir/init; \
+		echo 'mkdir -p /proc /sys /dev/shm /tmp' >> $$dir/init; \
+		echo 'mount -t proc none /proc' >> $$dir/init; \
+		echo 'mount -t sysfs none /sys' >> $$dir/init; \
+		echo 'mount -t tmpfs none /dev/shm' >> $$dir/init; \
+		echo 'ip link set eth0 up' >> $$dir/init; \
+		echo 'ip addr add 10.0.0.'$$((100+vm_id))'/24 dev eth0' >> $$dir/init; \
+		echo 'ip link set eth0 promisc on' >> $$dir/init; \
+		echo '/usr/bin/temp_rx_test' >> $$dir/init; \
+		echo 'poweroff -f' >> $$dir/init; \
+		chmod +x $$dir/init; \
+		cd $$dir && find . | cpio -o -H newc > ../vm$$vm_id.overlay.cpio 2>/dev/null; \
+		cd ../..; \
+		cat temp_vm_builds/base.cpio temp_vm_builds/vm$$vm_id.overlay.cpio > temp_vm_builds/vm$$vm_id.cpio; \
+	done
+	@echo "Starting 2 VMs..."
+	@( \
+		for vm_id in 0 1; do \
+			mac_byte=$$(printf '%02x' $$((16+vm_id))); \
+			$(QEMU) -M $(MACHINE) -m 512 -smp 1 -nographic -no-reboot \
+				-kernel $(KERNEL) -initrd temp_vm_builds/vm$$vm_id.cpio \
+				-append "$(KERNEL_APPEND)" \
+				-netdev socket,id=net$$vm_id,mcast=230.0.0.1:1234,localaddr=127.0.0.1 \
+				-device virtio-net-pci,netdev=net$$vm_id,mac=52:54:00:12:34:$$mac_byte \
+				-serial file:logs/test_rx/vm$$vm_id.log -monitor none -display none & \
+		done; \
+		sleep 30; \
+		pkill -f "qemu.*test_rx" 2>/dev/null || true \
+	)
+	@rm -f temp_rx_test
+	@rm -rf temp_vm_builds
+	@echo ""
+	@echo "=== VM0 LOG ===" && cat logs/test_rx/vm0.log
+	@echo ""
+	@echo "=== VM1 LOG ===" && cat logs/test_rx/vm1.log
 
 # Alias conveniente para PTP test (P5)
 ptp: pubsub_inter_ptp
@@ -890,7 +949,7 @@ p6:
 	@echo ""
 	@echo "Configuration:"
 	@echo "  - 4 RSUs (VM0-VM3): one per quadrant"
-	@echo "  - 5 Vehicles (VM4-VM8): migrate between quadrants"
+	@echo "  - 10 Vehicles (VM4-VM13): migrate between quadrants"
 	@echo "  - PTP Clock Synchronization"
 	@echo "  - MAC Authentication (XOR-based)"
 	@echo "  - Session Key Distribution"
@@ -902,17 +961,23 @@ p6:
 	@$(CXX) $(CXXFLAGS) -static -o temp_p6_test $(QEMU_TESTS)/test_pubsub_groups_security.cpp $(SOURCES) $(LDFLAGS)
 	@echo "✅ Cross-compilation completed"
 	@echo ""
-	@echo "Creating initramfs for 9 VMs (4 RSUs + 5 vehicles)..."
-	@mkdir -p temp_vm_builds/base
-	@echo "  📦 Extraindo initramfs base (busybox) uma vez..."
-	@cd temp_vm_builds/base && cpio -i < ../../initramfs.cpio >/dev/null 2>&1
+	@echo "Creating initramfs for 14 VMs (4 RSUs + 10 vehicles)..."
+	@if [ ! -d initramfs_base ]; then \
+		echo "  📦 Extraindo initramfs base (primeira vez)..."; \
+		mkdir -p initramfs_base; \
+		cd initramfs_base && cpio -i < ../initramfs.cpio >/dev/null 2>&1; \
+		mkdir -p usr/bin; \
+		echo "  ✅ initramfs_base criado (será reutilizado)"; \
+	else \
+		echo "  ✅ Usando initramfs_base existente"; \
+	fi
+	@mkdir -p temp_vm_builds
 	@echo "  📦 Copiando executável para a base..."
-	@mkdir -p temp_vm_builds/base/usr/bin
-	@cp temp_p6_test temp_vm_builds/base/usr/bin/
+	@cp temp_p6_test initramfs_base/usr/bin/
 	@echo "  📦 Empacotando base com o executável..."
-	@cd temp_vm_builds/base && find . | cpio -o -H newc > ../base_with_test.cpio 2>/dev/null
+	@cd initramfs_base && find . | cpio -o -H newc > ../temp_vm_builds/base_with_test.cpio 2>/dev/null
 	@echo "  🧩 Gerando overlays de init por VM..."
-	@for vm_id in 0 1 2 3 4 5 6 7 8; do \
+	@for vm_id in 0 1 2 3 4 5 6 7 8 9 10 11 12 13; do \
 		echo "    → VM$$vm_id"; \
 		dir=temp_vm_builds/overlay_vm$$vm_id; \
 		INIT=$$dir/init; \
@@ -929,7 +994,7 @@ p6:
 		elif [ $$vm_id -eq 3 ]; then \
 			echo 'echo "=== VM'$$vm_id': RSU WEST (Quadrant 4) ==="' >> $$INIT; \
 		else \
-			echo 'echo "=== VM'$$vm_id': VEHICLE ' $$((vm_id-3)) ' ==="' >> $$INIT; \
+			echo 'echo "=== VM'$$vm_id': VEHICLE '$$((vm_id-3))' ==="' >> $$INIT; \
 		fi; \
 		echo 'echo "Mounting filesystems..."' >> $$INIT; \
 		echo 'mkdir -p /proc /sys /dev/shm /tmp' >> $$INIT; \
@@ -941,9 +1006,9 @@ p6:
 		echo 'echo "Bringing up network interface..."' >> $$INIT; \
 		echo 'ip link set lo up' >> $$INIT; \
 		echo 'ip link set eth0 up' >> $$INIT; \
-		echo 'ip addr add 10.0.0.1'$$vm_id'/24 dev eth0' >> $$INIT; \
+		echo 'ip addr add 10.0.0.'$$((100+vm_id))'/24 dev eth0' >> $$INIT; \
 		echo 'ip link set eth0 promisc on' >> $$INIT; \
-		echo 'echo "✅ Network interface ready (IP: 10.0.0.1'$$vm_id', promiscuous mode)"' >> $$INIT; \
+		echo 'echo "✅ Network interface ready (IP: 10.0.0.'$$((100+vm_id))', promiscuous mode)"' >> $$INIT; \
 		echo 'echo "VM'$$vm_id' starting P6 test"' >> $$INIT; \
 		echo '/usr/bin/temp_p6_test' >> $$INIT; \
 		echo 'echo ""' >> $$INIT; \
@@ -954,16 +1019,16 @@ p6:
 		chmod +x $$INIT; \
 	done
 	@echo "  🔧 Empacotando overlays em paralelo..."
-	@(for vm_id in 0 1 2 3 4 5 6 7 8; do \
+	@(for vm_id in 0 1 2 3 4 5 6 7 8 9 10 11 12 13; do \
 		( cd temp_vm_builds/overlay_vm$$vm_id && find . | cpio -o -H newc > ../vm$$vm_id.overlay.cpio 2>/dev/null ) & \
 	done; wait)
 	@echo "  🔗 Concatenando base + overlay para cada VM..."
-	@for vm_id in 0 1 2 3 4 5 6 7 8; do \
+	@for vm_id in 0 1 2 3 4 5 6 7 8 9 10 11 12 13; do \
 		cat temp_vm_builds/base_with_test.cpio temp_vm_builds/vm$$vm_id.overlay.cpio > temp_vm_builds/vm$$vm_id.cpio; \
 	done
 	@echo "✅ All VM initramfs created"
 	@echo ""
-	@echo "Starting 9 QEMU VMs in parallel (4 RSUs + 5 vehicles)..."
+	@echo "Starting 14 QEMU VMs in parallel (4 RSUs + 10 vehicles)..."
 	@echo "Each VM will:"
 	@echo "  - Boot RISC-V Linux"
 	@echo "  - Initialize raw socket networking"
@@ -973,8 +1038,9 @@ p6:
 	@echo ""
 	@( \
 		pids=""; \
-		for vm_id in 0 1 2 3 4 5 6 7 8; do \
-			echo "🚀 Starting QEMU VM$$vm_id..."; \
+		for vm_id in 0 1 2 3 4 5 6 7 8 9 10 11 12 13; do \
+			mac_byte=$$(printf '%02x' $$((16+vm_id))); \
+			echo "🚀 Starting QEMU VM$$vm_id (MAC: 52:54:00:12:34:$$mac_byte)..."; \
 			$(QEMU) \
 				-M $(MACHINE) \
 				-m 1024 \
@@ -984,8 +1050,8 @@ p6:
 				-kernel $(KERNEL) \
 				-initrd temp_vm_builds/vm$$vm_id.cpio \
 				-append "$(KERNEL_APPEND)" \
-				-netdev socket,id=net$$vm_id,mcast=230.0.0.1:1234 \
-				-device virtio-net-pci,netdev=net$$vm_id,mac=52:54:00:12:34:1$$vm_id \
+				-netdev socket,id=net$$vm_id,mcast=230.0.0.1:1234,localaddr=127.0.0.1 \
+				-device virtio-net-pci,netdev=net$$vm_id,mac=52:54:00:12:34:$$mac_byte \
 				-object memory-backend-ram,id=ram$$vm_id,size=1024M,share=on \
 				-numa node,memdev=ram$$vm_id \
 				-serial file:logs/p6/vm$$vm_id.log \
@@ -993,10 +1059,10 @@ p6:
 				-display none & \
 			pids="$$pids $$!"; \
 		done; \
-		echo "⏳ All VMs started (4 RSUs + 5 vehicles). Waiting for completion..."; \
+		echo "⏳ All VMs started (4 RSUs + 10 vehicles). Waiting for completion..."; \
 		while :; do \
 			all_done=1; \
-			for vm_id in 0 1 2 3 4 5 6 7 8; do \
+			for vm_id in 0 1 2 3 4 5 6 7 8 9 10 11 12 13; do \
 				if ! grep -q "TEST COMPLETED" logs/p6/vm$$vm_id.log 2>/dev/null; then \
 					all_done=0; break; \
 				fi; \
@@ -1025,6 +1091,11 @@ p6:
 	@if [ -f logs/p6/vm6.log ]; then echo "  ✅ logs/p6/vm6.log (Vehicle 3)"; fi
 	@if [ -f logs/p6/vm7.log ]; then echo "  ✅ logs/p6/vm7.log (Vehicle 4)"; fi
 	@if [ -f logs/p6/vm8.log ]; then echo "  ✅ logs/p6/vm8.log (Vehicle 5)"; fi
+	@if [ -f logs/p6/vm9.log ]; then echo "  ✅ logs/p6/vm9.log (Vehicle 6)"; fi
+	@if [ -f logs/p6/vm10.log ]; then echo "  ✅ logs/p6/vm10.log (Vehicle 7)"; fi
+	@if [ -f logs/p6/vm11.log ]; then echo "  ✅ logs/p6/vm11.log (Vehicle 8)"; fi
+	@if [ -f logs/p6/vm12.log ]; then echo "  ✅ logs/p6/vm12.log (Vehicle 9)"; fi
+	@if [ -f logs/p6/vm13.log ]; then echo "  ✅ logs/p6/vm13.log (Vehicle 10)"; fi
 	@echo ""
 
 	@echo "========================================="
@@ -1033,9 +1104,12 @@ p6:
 	@echo "========================================="
 
 clean:
-	rm -f test_nic_send test_nic_receive test_protocol_send test_protocol_receive test_protocol_multi test_protocol_main test_communicator_send test_communicator_receive test_shared_memory_engine test_raw_socket_engine test_component_intra_vm test_component_simple test_qemu_real test_inter_vm_multicast test_qemu_inter_vm test_ipc
-	rm -f temp_automotive_test temp_pubsub_test temp_pubsub_inter_test temp_pubsub_inter_ptp_test
+	rm -f test_nic_send test_nic_receive test_protocol_send test_protocol_receive test_protocol_multi test_protocol_main test_communicator_send test_communicator_receive test_shared_memory_engine test_raw_socket_engine test_component_intra_vm test_component_simple test_qemu_real test_inter_vm_multicast test_qemu_inter_vm test_ipc test_rawsocket_reception
+	rm -f temp_automotive_test temp_pubsub_test temp_pubsub_inter_test temp_pubsub_inter_ptp_test temp_p6_test temp_rx_test
 	rm -rf temp_vm_builds logs/
+
+clean-all: clean
+	rm -rf initramfs_base
 
 .PHONY: help
 help:
@@ -1061,11 +1135,13 @@ help:
 	@echo "=== QEMU Tests ==="
 	@echo "  shm                 - Run shared memory test in QEMU VM (car simulation)"
 	@echo "  rawsocket           - Run inter-VM communication test with raw sockets"
+	@echo "  test_rx             - Test raw socket reception with 2 VMs (diagnostic)"
 	@echo "  pubsub_intra        - Run intra-VM pub/sub test (P4 - within one VM)"
 	@echo "  pubsub_inter        - Run inter-VM pub/sub test (P4 - between VMs/cars)"
 	@echo "  pubsub_inter_ptp    - Run inter-VM pub/sub with PTP sync (P5 - RSU + 3 VMs)"
 	@echo "  ptp                 - Alias for pubsub_inter_ptp (P5 - PTP Clock Sync)"
 	@echo ""
 	@echo "=== Utilities ==="
-	@echo "  clean               - Remove all test executables"
+	@echo "  clean               - Remove test executables and temp files (keeps initramfs_base)"
+	@echo "  clean-all           - Remove everything including initramfs_base"
 	@echo "  help                - Show this help message"

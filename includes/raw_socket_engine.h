@@ -8,8 +8,8 @@
 #include <linux/if_packet.h>
 #include <net/ethernet.h>
 #include <net/if.h>
-#include <signal.h>
 #include <sys/signalfd.h>
+#include <signal.h>
 #include <fcntl.h>
 #include <cstring>
 #include <unistd.h>
@@ -23,7 +23,7 @@
 
 /**
  * Real raw socket engine for inter-VM communication
- * Uses SIGIO signal-driven I/O for efficient frame reception (no polling/sleep)
+ * Uses SIGIO for asynchronous frame reception
  */
 class RawSocketEngine
 {
@@ -57,9 +57,8 @@ private:
     bool bind_to_interface();
     void cleanup_socket();
 
-    // Signal-driven I/O
+    // SIGIO-based async I/O
     bool setup_sigio();
-    void cleanup_sigio();
     void sigio_monitor_thread();
     void start_sigio_thread();
     void stop_sigio_thread();
@@ -89,11 +88,10 @@ private:
     Ethernet::Address _interface_mac;  // Real MAC from network interface
     Ethernet::Address _configured_mac; // MAC configured for this engine
 
-    // Signal-driven I/O
+    // SIGIO-based async I/O
+    int _signal_fd;
     std::thread _sigio_thread;
     std::atomic<bool> _sigio_running;
-    int _signal_fd;
-    sigset_t _signal_mask;
     RxCallback _rx_callback;
 
     // Statistics
@@ -112,18 +110,14 @@ inline RawSocketEngine::RawSocketEngine(const Ethernet::Address& configured_mac)
     , _my_pid(getpid())
     , _interface_index(-1)
     , _configured_mac(configured_mac)
-    , _sigio_running(false)
     , _signal_fd(-1)
+    , _sigio_running(false)
     , _frames_sent(0)
     , _frames_received(0)
     , _frames_dropped(0)
 {
     Debug::log("[RawSocketEngine] Constructor with configured MAC: ", mac_to_str(configured_mac),
                " (PID=", _my_pid, ")");
-
-    // Initialize signal mask
-    sigemptyset(&_signal_mask);
-    sigaddset(&_signal_mask, SIGIO);
 }
 
 inline RawSocketEngine::~RawSocketEngine()
@@ -165,7 +159,15 @@ inline bool RawSocketEngine::open()
         return false;
     }
 
-    // Setup signal-driven I/O
+    // Set non-blocking mode
+    int flags = fcntl(_raw_socket_fd, F_GETFL, 0);
+    if (fcntl(_raw_socket_fd, F_SETFL, flags | O_NONBLOCK) == -1) {
+        perror("[RawSocketEngine] fcntl F_SETFL failed");
+        cleanup_socket();
+        return false;
+    }
+
+    // Setup SIGIO for async notification
     if (!setup_sigio()) {
         Debug::log("[RawSocketEngine] Failed to setup SIGIO");
         cleanup_socket();
@@ -192,8 +194,11 @@ inline void RawSocketEngine::close()
     // Stop SIGIO thread first
     stop_sigio_thread();
 
-    // Cleanup SIGIO
-    cleanup_sigio();
+    // Cleanup signal fd
+    if (_signal_fd != -1) {
+        ::close(_signal_fd);
+        _signal_fd = -1;
+    }
 
     // Cleanup socket
     cleanup_socket();
@@ -217,8 +222,8 @@ inline int RawSocketEngine::send(const Frame& frame)
     Debug::log("[RawSocketEngine] send(): ",
                "dst=", mac_to_str(Ethernet::from_bytes(frame.dst)),
                " src=", mac_to_str(Ethernet::from_bytes(frame.src)),
-               " ethertype=0x", std::hex, frame.ethertype, std::dec,
-               " payload_size=", frame.payload_size);
+               " ethertype=0x", std::hex, static_cast<uint16_t>(frame.ethertype), std::dec,
+               " payload_size=", static_cast<uint16_t>(frame.payload_size));
 
     if (send_raw_frame(frame)) {
         _frames_sent.fetch_add(1);
@@ -298,57 +303,43 @@ inline void RawSocketEngine::cleanup_socket()
 }
 
 // ============================================================================
-// Private Methods - Signal-Driven I/O
+// Private Methods - SIGIO-Based Async I/O
 // ============================================================================
 
 inline bool RawSocketEngine::setup_sigio()
 {
-    // Block SIGIO for all threads
-    if (pthread_sigmask(SIG_BLOCK, &_signal_mask, nullptr) != 0) {
-        perror("[RawSocketEngine] pthread_sigmask failed");
+    // Block SIGIO in current thread so we can handle it via signalfd
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGIO);
+
+    if (sigprocmask(SIG_BLOCK, &mask, nullptr) == -1) {
+        perror("[RawSocketEngine] sigprocmask failed");
         return false;
     }
 
-    // Create signalfd for handling SIGIO (blocking read)
-    _signal_fd = signalfd(-1, &_signal_mask, SFD_CLOEXEC);
+    // Create signalfd to receive SIGIO
+    _signal_fd = signalfd(-1, &mask, SFD_NONBLOCK);
     if (_signal_fd == -1) {
         perror("[RawSocketEngine] signalfd failed");
         return false;
     }
 
-    // Set socket for async I/O (generates SIGIO when data arrives)
-    if (fcntl(_raw_socket_fd, F_SETFL, O_ASYNC | O_NONBLOCK) == -1) {
-        perror("[RawSocketEngine] fcntl F_SETFL failed");
-        return false;
-    }
-
-    // Set owner process for SIGIO
+    // Set socket owner to this process
     if (fcntl(_raw_socket_fd, F_SETOWN, _my_pid) == -1) {
         perror("[RawSocketEngine] fcntl F_SETOWN failed");
         return false;
     }
 
-    // Set signal for async I/O
-    if (fcntl(_raw_socket_fd, F_SETSIG, SIGIO) == -1) {
-        perror("[RawSocketEngine] fcntl F_SETSIG failed");
+    // Enable SIGIO/FASYNC on socket
+    int flags = fcntl(_raw_socket_fd, F_GETFL, 0);
+    if (fcntl(_raw_socket_fd, F_SETFL, flags | O_ASYNC) == -1) {
+        perror("[RawSocketEngine] fcntl F_SETFL O_ASYNC failed");
         return false;
     }
 
-    Debug::log("[RawSocketEngine] SIGIO setup complete");
+    Debug::log("[RawSocketEngine] SIGIO setup complete (signal_fd=", _signal_fd, ")");
     return true;
-}
-
-inline void RawSocketEngine::cleanup_sigio()
-{
-    if (_signal_fd != -1) {
-        ::close(_signal_fd);
-        _signal_fd = -1;
-    }
-
-    // Restore signal mask
-    sigset_t empty_mask;
-    sigemptyset(&empty_mask);
-    pthread_sigmask(SIG_SETMASK, &empty_mask, nullptr);
 }
 
 inline void RawSocketEngine::start_sigio_thread()
@@ -361,9 +352,6 @@ inline void RawSocketEngine::stop_sigio_thread()
 {
     _sigio_running.store(false);
 
-    // Send signal to unblock the signalfd read
-    pthread_kill(_sigio_thread.native_handle(), SIGIO);
-
     if (_sigio_thread.joinable()) {
         _sigio_thread.join();
     }
@@ -371,29 +359,57 @@ inline void RawSocketEngine::stop_sigio_thread()
 
 inline void RawSocketEngine::sigio_monitor_thread()
 {
-    Debug::log("[RawSocketEngine] Receiver thread ready on ", _interface_name);
+    Debug::log("[RawSocketEngine] SIGIO receiver thread ready on ", _interface_name);
+
+    // First, drain any pending frames
+    while (receive_frame()) {}
 
     while (_sigio_running.load()) {
-        // Block until SIGIO arrives (no polling, no sleep!)
-        struct signalfd_siginfo si;
-        ssize_t bytes = read(_signal_fd, &si, sizeof(si));
+        // Wait for SIGIO via signalfd with timeout
+        fd_set readfds;
+        FD_ZERO(&readfds);
+        FD_SET(_signal_fd, &readfds);
+
+        struct timeval timeout;
+        timeout.tv_sec = 0;
+        timeout.tv_usec = 100000; // 100ms timeout
+
+        int ret = select(_signal_fd + 1, &readfds, nullptr, nullptr, &timeout);
 
         if (!_sigio_running.load()) {
             break;
         }
 
-        if (bytes == sizeof(si) && si.ssi_signo == SIGIO) {
-            // SIGIO received - process all available frames
+        if (ret < 0) {
+            if (errno == EINTR) continue;
+            perror("[RawSocketEngine] select failed");
+            break;
+        }
+
+        if (ret == 0) {
+            // Timeout - check for any frames anyway (poll fallback)
+            while (receive_frame() && _sigio_running.load()) {}
+            continue;
+        }
+
+        if (FD_ISSET(_signal_fd, &readfds)) {
+            // Read and discard signal info
+            struct signalfd_siginfo siginfo;
+            ssize_t s = read(_signal_fd, &siginfo, sizeof(siginfo));
+            if (s != sizeof(siginfo)) {
+                if (errno != EAGAIN) {
+                    perror("[RawSocketEngine] signalfd read failed");
+                }
+            }
+
+            // Process all available frames
             while (receive_frame() && _sigio_running.load()) {
                 // Loop until EAGAIN
             }
-        } else if (bytes == -1 && errno != EAGAIN && errno != EINTR) {
-            perror("[RawSocketEngine] signalfd read failed");
-            break;
         }
     }
 
-    Debug::log("[RawSocketEngine] Receiver thread stopped");
+    Debug::log("[RawSocketEngine] SIGIO receiver thread stopped");
 }
 
 // ============================================================================
@@ -430,8 +446,8 @@ inline bool RawSocketEngine::receive_frame()
         Debug::log("[RawSocketEngine] RX: bytes=", bytes,
                    " dst=", mac_to_str(Ethernet::from_bytes(frame.dst)),
                    " src=", mac_to_str(Ethernet::from_bytes(frame.src)),
-                   " ethertype=0x", std::hex, frame.ethertype, std::dec,
-                   " payload=", frame.payload_size);
+                   " ethertype=0x", std::hex, static_cast<uint16_t>(frame.ethertype), std::dec,
+                   " payload=", static_cast<uint16_t>(frame.payload_size));
 
         if (_rx_callback) {
             _rx_callback(frame);

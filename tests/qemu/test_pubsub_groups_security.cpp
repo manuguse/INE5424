@@ -32,8 +32,8 @@
 #include "../../includes/nic.h"
 #include "../../includes/raw_socket_engine.h"
 #include "../../includes/shared_memory_engine.h"
-#include "../../includes/rsu.h"
 #include "../../includes/ipc.h"
+// Note: rsu.h is included via nic.h (provides Quadrant enum and RSU class)
 
 // =============================================================================
 // TEST CONFIGURATION

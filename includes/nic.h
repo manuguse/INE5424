@@ -9,25 +9,7 @@
 #include "ethernet.h"
 #include "observer.h"
 #include "debug.h"
-
-// P6: Quadrantes Espaciais
-enum Quadrant : uint8_t {
-    QUADRANT_NONE   = 0,
-    QUADRANT_NORTH  = 1,
-    QUADRANT_SOUTH  = 2,
-    QUADRANT_EAST   = 3,
-    QUADRANT_WEST   = 4
-};
-
-inline const char* quadrant_str(Quadrant q) {
-    switch (q) {
-        case QUADRANT_NORTH: return "NORTH";
-        case QUADRANT_SOUTH: return "SOUTH";
-        case QUADRANT_EAST:  return "EAST";
-        case QUADRANT_WEST:  return "WEST";
-        default: return "NONE";
-    }
-}
+#include "rsu.h"  // For Quadrant enum and quadrant_str()
 
 // Buffer de Frame com metadados P6
 template<typename T>
@@ -124,7 +106,7 @@ public:
 
         int result = 0;
 
-        Address vm_bc_addr = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+        Address vm_bc_addr{{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}};
 
         if (dst == vm_bc_addr) {
             result = _raw.send(frame);
@@ -296,8 +278,10 @@ private:
         }
 
         // P6: Filtro de quadrante (simula distância física)
-        if (_current_quadrant != QUADRANT_NONE && frame.payload_size >= 10) {
-            uint8_t frame_quadrant = frame.payload[8];
+        // Protocol Header: src_port(2) + dst_port(2) + size(2) + quadrant(1) + msg_type(1) = 8 bytes
+        // quadrant está no offset 6
+        if (_current_quadrant != QUADRANT_NONE && frame.payload_size >= 8) {
+            uint8_t frame_quadrant = frame.payload[6];
 
             if (frame_quadrant != QUADRANT_NONE &&
                 frame_quadrant != static_cast<uint8_t>(_current_quadrant)) {
