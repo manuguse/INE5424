@@ -213,13 +213,38 @@ public:
 
     /**
      * attach() - Chamado pelo Component Process
+     *
+     * IMPORTANTE: Após fork(), o processo filho herda os membros estáticos do pai.
+     * Se o pai era Gateway (_is_gateway=true), o filho precisa fazer attach como Component.
+     * Verificamos isso e resetamos os membros para permitir o attach correto.
      */
     static int attach(uint16_t component_port) {
-        if (_region != nullptr) {
-            Debug::log("[IPC] Already attached");
+        std::cout << "[IPC::attach] START port=" << component_port
+                  << " _region=" << (_region != nullptr ? "set" : "null")
+                  << " _is_gateway=" << _is_gateway << std::endl;
+
+        // Se já é um Component com attach válido, retorna
+        if (_region != nullptr && !_is_gateway && _my_component_idx >= 0) {
+            Debug::log("[IPC] Already attached as Component idx=", _my_component_idx);
             return _my_component_idx;
         }
 
+        // Após fork() de Gateway: filho herda _region mas precisa fazer attach próprio
+        // Resetamos para permitir attach correto como Component
+        if (_region != nullptr && _is_gateway) {
+            std::cout << "[IPC::attach] Post-fork: resetting Gateway state" << std::endl;
+            Debug::log("[IPC] Post-fork: resetting inherited Gateway state for Component attach");
+            // Não fechamos _shm_fd pois o descritor é compartilhado com pai
+            // Apenas resetamos estado local
+            _region = nullptr;
+            _shm_fd = -1;
+            _is_gateway = false;
+            _my_component_idx = -1;
+            _my_port = 0;
+            // eventfds são herdados do pai e continuam válidos
+        }
+
+        std::cout << "[IPC::attach] Opening shm " << SHM_NAME << std::endl;
         Debug::log("[IPC] Component attaching, port=", component_port);
 
         // 1. Abrir shared memory existente

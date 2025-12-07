@@ -192,8 +192,8 @@ public:
             from->port = header.src_port;
         }
 
-        Debug::log("[Protocol] DELIVER src_port=", header.src_port,
-                " dst_port=", header.dst_port, " payload_size=", payload_size);
+        Debug::log("[Protocol] DELIVER src_port=", static_cast<uint16_t>(header.src_port),
+                " dst_port=", static_cast<uint16_t>(header.dst_port), " payload_size=", payload_size);
 
         _nic->free(buf);
         return static_cast<int>(payload_size);
@@ -248,6 +248,10 @@ public:
             // Car: usa threads de IPC
             Debug::log("[Protocol::init_comm_threads] Initializing IPC shared memory");
             IPC::initialize();
+
+            // Sync current quadrant from NIC (important for JOIN messages)
+            _current_quadrant = _nic->get_quadrant();
+            Debug::log("[Protocol::init_comm_threads] Car initial quadrant=", quadrant_str(_current_quadrant));
 
             _ipc_running = true;
             _ipc_to_network_thread = std::thread(&Protocol::ipc_to_network_thread_func, this);
@@ -440,19 +444,38 @@ private:
                 }
 
                 case MSG_KEYDIST: {
-                    // Extrai session_key do payload
                     if (payload_size >= sizeof(uint32_t)) {
                         uint32_t session_key;
                         std::memcpy(&session_key, payload, sizeof(uint32_t));
                         _session_key = session_key;
                         _has_group.store(true);
 
-                        Debug::log("[Protocol] Received session_key=0x",
+                        Debug::log("[Protocol] Received KEYDIST session_key=0x",
                                    std::hex, session_key, std::dec);
 
-                        // Encaminha chave para Components via IPC (com msg_type)
-                        if (payload_size > IPC::MTU) payload_size = IPC::MTU;
-                        IPC::gateway_send(header.src_port, header.dst_port, payload, payload_size, MSG_KEYDIST);
+                        uint8_t ipc_buffer[IPC::MTU];
+                        uint16_t off = 0;
+
+                        uint8_t ipc_msg_type = static_cast<uint8_t>(MSG_KEYDIST);
+                        std::memcpy(ipc_buffer + off, &ipc_msg_type, sizeof(ipc_msg_type));
+                        off += sizeof(ipc_msg_type);
+
+                        uint64_t ts = get_local_timestamp_us();
+                        std::memcpy(ipc_buffer + off, &ts, sizeof(ts));
+                        off += static_cast<uint16_t>(sizeof(ts));
+
+                        uint16_t data_type = 0;
+                        std::memcpy(ipc_buffer + off, &data_type, sizeof(data_type));
+                        off += sizeof(data_type);
+
+                        uint32_t period = 0;
+                        std::memcpy(ipc_buffer + off, &period, sizeof(period));
+                        off += sizeof(period);
+
+                        std::memcpy(ipc_buffer + off, &session_key, sizeof(session_key));
+                        off += static_cast<uint16_t>(sizeof(session_key));
+
+                        IPC::gateway_send(header.src_port, header.dst_port, ipc_buffer, off, MSG_KEYDIST);
                     }
                     break;
                 }
@@ -649,15 +672,32 @@ private:
         if (!_rsu) return;
 
         NIC_Address self_mac = _nic->address();
-
         Address from(self_mac, 0);
-        Address to(target_mac, 0);  // Unicast para o carro que fez JOIN
+        Address to(target_mac, 0);
 
         uint32_t session_key = _rsu->get_session_key();
-        this->send(from, to, &session_key, sizeof(session_key), MSG_KEYDIST);
 
-        Debug::log("[Protocol/RSU] Sent KEYDIST to car session_key=0x",
-                   std::hex, session_key, std::dec);
+        Header header(static_cast<std::uint16_t>(from.port),
+                      static_cast<std::uint16_t>(to.port),
+                      static_cast<std::uint16_t>(sizeof(session_key)),
+                      static_cast<std::uint8_t>(QUADRANT_NONE),
+                      MSG_KEYDIST);
+
+        unsigned int total_size = sizeof(Header) + sizeof(session_key);
+        std::uint8_t payload[sizeof(Header) + sizeof(session_key)];
+        std::memcpy(payload, &header, sizeof(Header));
+        std::memcpy(payload + sizeof(Header), &session_key, sizeof(session_key));
+
+        _nic->send(from.paddr, to.paddr, PROTOCOL_NUMBER, payload, total_size);
+
+        Debug::log("[Protocol/RSU] Sent KEYDIST to ",
+                   static_cast<int>(target_mac.bytes[0]), ":",
+                   static_cast<int>(target_mac.bytes[1]), ":",
+                   static_cast<int>(target_mac.bytes[2]), ":",
+                   static_cast<int>(target_mac.bytes[3]), ":",
+                   static_cast<int>(target_mac.bytes[4]), ":",
+                   static_cast<int>(target_mac.bytes[5]),
+                   " session_key=0x", std::hex, session_key, std::dec);
     }
 
     // ===================================================
@@ -686,7 +726,12 @@ private:
 
     void send_join()
     {
-        Debug::log("[Protocol] Sending JOIN to quadrant ", quadrant_str(_current_quadrant));
+        // IMPORTANTE: Sempre pega quadrante atual do NIC, não do cache _current_quadrant
+        // que pode estar desatualizado após rotação de quadrante
+        Quadrant current_quad = _nic->get_quadrant();
+        _current_quadrant = current_quad;  // Atualiza cache
+
+        Debug::log("[Protocol] Sending JOIN to quadrant ", quadrant_str(current_quad));
 
         NIC_Address self_mac = _nic->address();
         NIC_Address broadcast_mac{{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}};

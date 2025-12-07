@@ -223,8 +223,18 @@ public:
         std::lock_guard<std::mutex> lock(_mutex);
         auto it = _members.begin();
         while (it != _members.end()) {
-            uint64_t elapsed = current_time - it->last_seen_time;
-            if (elapsed > MEMBER_TIMEOUT_US) {
+            // Usa aritmética com sinal para evitar underflow
+            // (pode acontecer se timestamps estiverem dessincronizados)
+            int64_t elapsed = static_cast<int64_t>(current_time) - static_cast<int64_t>(it->last_seen_time);
+
+            // Se elapsed negativo, há alguma anomalia de timestamp - não remove membro
+            if (elapsed < 0) {
+                Debug::log("[RSU] Warning: negative elapsed time, skipping timeout check");
+                ++it;
+                continue;
+            }
+
+            if (static_cast<uint64_t>(elapsed) > MEMBER_TIMEOUT_US) {
                 Debug::log("[RSU] Member TIMED OUT (", elapsed / 1000000, "s)");
                 it = _members.erase(it);
             } else {

@@ -48,8 +48,13 @@ COMMUNICATOR_TESTS = $(TESTS_DIR)/communicator
 ENGINE_TESTS = $(TESTS_DIR)/engines
 COMPONENT_TESTS = $(TESTS_DIR)/component
 QEMU_TESTS = $(TESTS_DIR)/qemu
+UNIT_TESTS = $(TESTS_DIR)/unit
 
-.PHONY: all clean test_all test_nic test_protocol test_communicator test_engines test_component test_ipc shm rawsocket pubsub_intra pubsub_inter pubsub_inter_ptp ptp p1 p2 p3 p4 p5 p6
+# Native compiler for unit tests (runs on host, not RISC-V)
+HOST_CXX := g++
+HOST_CXXFLAGS := -std=c++17 -I. -pthread -O2 -g -Wall
+
+.PHONY: all clean test_all test_nic test_protocol test_communicator test_engines test_component test_ipc test_unit shm rawsocket pubsub_intra pubsub_inter pubsub_inter_ptp ptp p1 p2 p3 p4 p5 p6
 
 .DEFAULT_GOAL := p6
 
@@ -113,6 +118,14 @@ test_ipc: $(TESTS_DIR)/test_ipc.cpp
 	@echo "   RUNNING IPC UNIT TEST"
 	@echo "========================================="
 	./test_ipc
+
+# Unit Tests (P6 - runs on HOST, not RISC-V)
+test_unit: $(UNIT_TESTS)/test_unit.cpp
+	$(HOST_CXX) $(HOST_CXXFLAGS) -o $@ $<
+	@echo "========================================="
+	@echo "   RUNNING P6 UNIT TESTS"
+	@echo "========================================="
+	./test_unit
 
 # QEMU Tests
 test_qemu_real: $(QEMU_TESTS)/test_real_multi_process.cpp $(SOURCES)

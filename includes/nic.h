@@ -108,12 +108,14 @@ public:
 
         Address vm_bc_addr{{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}};
 
-        if (dst == vm_bc_addr) {
-            result = _raw.send(frame);
-            Debug::log("[NIC] TX Inter-VM via Raw");
-        } else if (dst == _mac) {
+        if (dst == _mac) {
+            // Intra-VM: para si mesmo via shared memory
             result = _shared.send(frame);
             Debug::log("[NIC] TX Intra-VM via Shared");
+        } else {
+            // Inter-VM: broadcast ou unicast para outra VM via raw socket
+            result = _raw.send(frame);
+            Debug::log("[NIC] TX Inter-VM via Raw (", (dst == vm_bc_addr ? "broadcast" : "unicast"), ")");
         }
 
         return result;

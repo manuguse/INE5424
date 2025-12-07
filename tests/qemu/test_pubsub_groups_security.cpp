@@ -203,16 +203,28 @@ void run_component(int vm_id, int component_id) {
               << ", interested in type " << static_cast<int>(interest_type) << std::endl;
 
     // Attach to IPC (shared memory already created by Gateway/Protocol)
-    IPC ipc;
     uint16_t my_port = static_cast<uint16_t>(100 + component_id);
 
-    if (ipc.attach(my_port) < 0) {
-        std::cerr << "[Component " << component_id << "] Failed to attach to IPC" << std::endl;
+    std::cout << "[Component " << component_id << "] Calling IPC::attach(" << my_port << ")..." << std::endl;
+
+    int attach_result = -1;
+    try {
+        attach_result = IPC::attach(my_port);
+    } catch (const std::exception& e) {
+        std::cerr << "[Component " << component_id << "] IPC::attach() exception: " << e.what() << std::endl;
         return;
     }
-    std::cout << "[Component " << component_id << "] Attached to IPC on port " << my_port << std::endl;
+
+    if (attach_result < 0) {
+        std::cerr << "[Component " << component_id << "] Failed to attach to IPC (returned " << attach_result << ")" << std::endl;
+        return;
+    }
+    std::cout << "[Component " << component_id << "] Attached to IPC on port " << my_port << " (idx=" << attach_result << ")" << std::endl;
 
     int messages_sent = 0;
+
+    // Create IPC instance (usa membros static configurados pelo attach)
+    IPC ipc;
 
     // Create addresses
     IPC::Address my_addr(nullptr, my_port);
@@ -239,7 +251,7 @@ void run_component(int vm_id, int component_id) {
 
     std::cout << "[Component " << component_id << "] Finished. TX=" << messages_sent << std::endl;
 
-    ipc.detach();
+    IPC::detach();
 }
 
 // =============================================================================
