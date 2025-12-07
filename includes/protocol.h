@@ -13,8 +13,7 @@
 #include "debug.h"
 #include "observer.h"
 #include "ipc.h"
-#include "group_manager.h"
-#include "mac_generator.h"
+#include "rsu.h"
 
 template <typename NIC>
 class Protocol : private NIC::Observer
@@ -28,12 +27,13 @@ public:
     // ===================================================
     // MESSAGE TYPES
     // ===================================================
-    enum MessageType : uint8_t {
-        MSG_DATA             = 0x00,  // Application data
-        MSG_INTEREST         = 0x01,  // Interest declaration
-        MSG_PTP              = 0x02,  // PTP synchronization
-        MSG_JOIN             = 0x03,  // Group join request
-        MSG_KEY_DISTRIBUTION = 0x04   // Session key distribution
+        enum MsgType : uint8_t {
+        MSG_RESPONSE     = 0x00,
+        MSG_INTEREST     = 0x01,
+        MSG_PTP          = 0x02,
+        MSG_KEYDIST      = 0x03,
+        MSG_JOIN         = 0x04,
+        MSG_SHUTDOWN     = 0xFF
     };
 
     // ===================================================
@@ -66,20 +66,19 @@ public:
     };
 
     // ===================================================
-    // PROTOCOL HEADER
+    // PROTOCOL HEADER (8 bytes)
     // ===================================================
     struct Header {
         std::uint16_t src_port;     // Source virtual port
         std::uint16_t dst_port;     // Destination virtual port
         std::uint16_t size;         // Payload size
-        std::uint16_t checksum;     // Simple checksum
         std::uint8_t  quadrant;     // Sender's quadrant (1-4, or 0=NONE)
-        std::uint8_t  msg_type;     // Message type (MessageType enum)
+        std::uint8_t  msg_type;     // Message type (MsgType enum)
 
-        Header() : src_port(0), dst_port(0), size(0), checksum(0), quadrant(0), msg_type(MSG_DATA) {}
+        Header() : src_port(0), dst_port(0), size(0), quadrant(0), msg_type(MSG_RESPONSE) {}
 
-        Header(std::uint16_t sp, std::uint16_t dp, std::uint16_t sz, std::uint8_t quad = 0, MessageType type = MSG_DATA)
-            : src_port(sp), dst_port(dp), size(sz), checksum(0), quadrant(quad), msg_type(type) {}
+        Header(std::uint16_t sp, std::uint16_t dp, std::uint16_t sz, std::uint8_t quad = 0, MsgType type = MSG_RESPONSE)
+            : src_port(sp), dst_port(dp), size(sz), quadrant(quad), msg_type(type) {}
     } __attribute__((packed));
 
     // ===================================================
@@ -91,18 +90,32 @@ public:
     // ===================================================
     // CONSTRUCTOR / DESTRUCTOR
     // ===================================================
-    Protocol(NIC* nic, uint32_t origin = 0, bool is_rsu = false, Quadrant quadrant = QUADRANT_NONE)
+
+    // Construtor para Carro
+    Protocol(NIC* nic, uint32_t origin = 0)
         : _nic(nic)
         , _local_port(1)
         , _origin(origin)
-        , _ptp_running(false)
-        , _ipc_running(false)
-        , _timeout_running(false)
-        , _group_manager(origin, is_rsu, quadrant)  // P6: Initialize GroupManager
+        , _is_rsu(false)
     {
-        Debug::log("[Protocol] Initialized with origin=", origin,
-                   " is_rsu=", is_rsu,
-                   " quadrant=", quadrant_str(quadrant));
+        Debug::log("[Protocol] Car initialized with origin=", origin);
+        if (_nic) {
+            attach_impl();
+        }
+    }
+
+    // Construtor para RSU (requer ponteiro RSU e ptp_interval)
+    Protocol(NIC* nic, RSU* rsu, uint32_t ptp_interval_ms)
+        : _nic(nic)
+        , _local_port(1)
+        , _origin(rsu ? rsu->get_origin() : 0)
+        , _is_rsu(true)
+        , _rsu(rsu)
+        , _rsu_ptp_interval_ms(ptp_interval_ms)
+    {
+        Debug::log("[Protocol/RSU] Initialized with origin=", _origin,
+                   " session_key=0x", std::hex, (rsu ? rsu->get_session_key() : 0), std::dec,
+                   " ptp_interval=", ptp_interval_ms, "ms");
         if (_nic) {
             attach_impl();
         }
@@ -111,866 +124,625 @@ public:
     // ===================================================
     // COMMUNICATION METHODS
     // ===================================================
-    int send_impl(const Address& from, const Address& to, const void* data, unsigned int size, MessageType msg_type = MSG_DATA);
-
-    int receive_impl(Address* from, void* data, unsigned int size, unsigned int local_port);
-
-    void attach_impl();
-    void detach_impl();
-
-    // ===================================================
-    // PTP (Precision Time Protocol) METHODS
-    // ===================================================
-
-    /**
-     * Initialize as PTP master (RSU - Road Sign Unit)
-     * @param sync_period_us Period between SYNC broadcasts (default: 1 second)
-     * @param adjust_kernel_clock If true, adjusts system clock (requires root)
-     */
-    void init_ptp_master(uint32_t sync_period_us = 1000000, bool adjust_kernel_clock = false);
-
-    /**
-     * Initialize as PTP slave (normal vehicle)
-     * @param max_drift_us Maximum drift before requesting sync (default: 100ms)
-     * @param adjust_kernel_clock If true, adjusts system clock (requires root)
-     */
-    void init_ptp_slave(uint32_t max_drift_us = 100000, bool adjust_kernel_clock = false);
-
-    /**
-     * Get synchronized timestamp using PTP-corrected clock
-     * @return Current time in microseconds (local time + clock offset)
-     */
-    uint64_t get_sync_timestamp_us() const;
-
-    /**
-     * Stop PTP threads and cleanup
-     */
-    void stop_ptp();
-
-    /**
-     * Get current clock offset (for debugging/monitoring)
-     * @return Clock offset in microseconds
-     */
-    int64_t get_clock_offset() const {
-        return _ptp_state.clock_offset.load();
-    }
-
-    /**
-     * Check if PTP is synchronized (after first offset calculation)
-     * @return True if synchronized, false otherwise
-     */
-    bool is_synchronized() const {
-        return _ptp_state.is_synchronized.load();
-    }
-
-    /**
-     * Get current jitter in microseconds
-     * @return Jitter value (variation between consecutive offsets)
-     */
-    int64_t get_jitter_us() const {
-        return _ptp_state.jitter_us.load();
-    }
-
-    /**
-     * Get current drift rate in parts per million
-     * @return Drift rate in ppm
-     */
-    int64_t get_drift_rate_ppm() const {
-        return _ptp_state.drift_rate_ppm.load();
-    }
-
-    // ===================================================
-    // IPC (Inter-Process Communication) METHODS
-    // ===================================================
-
-    /**
-     * Initialize IPC receiver thread (Gateway only)
-     * Reads messages from IPC ring buffer and forwards to network
-     */
-    void init_ipc();
-
-    /**
-     * Stop IPC thread and cleanup
-     */
-    void stop_ipc();
-
-    // ===================================================
-    // P6: SECURITY AND GROUP MANAGEMENT METHODS
-    // ===================================================
-
-    /**
-     * Get reference to GroupManager (for Component to access session_key)
-     * @return Reference to GroupManager
-     */
-    GroupManager& get_group_manager() {
-        return _group_manager;
-    }
-
-    /**
-     * Send JOIN message to RSU when entering a quadrant
-     * @param quadrant Quadrant to join (1-4)
-     */
-    void send_join(Quadrant quadrant);
-
-    /**
-     * Send KEY_DISTRIBUTION message (RSU only)
-     * Broadcasts session_key to all members in the quadrant
-     * @param quadrant Quadrant to distribute key for
-     */
-    void send_key_distribution(Quadrant quadrant);
-
-    /**
-     * Initialize member timeout thread (RSU only)
-     * Periodically checks for inactive members and removes them
-     */
-    void init_member_timeout_thread();
-
-    /**
-     * Stop member timeout thread
-     */
-    void stop_member_timeout_thread();
-
-    /**
-     * Handle JOIN message received from a vehicle
-     * RSU only: adds vehicle to group and sends KEY_DISTRIBUTION
-     * @param header Protocol header with quadrant
-     * @param sender Address of sender
-     */
-    void handle_join(const Header& header, const Address& sender);
-
-    /**
-     * Handle KEY_DISTRIBUTION message received from RSU
-     * Vehicle only: stores session_key from RSU
-     * @param header Protocol header with quadrant
-     * @param payload Payload containing session_key
-     * @param payload_size Size of payload
-     */
-    void handle_key_distribution(const Header& header, const void* payload, unsigned int payload_size);
-
-private:
-    // ===================================================
-    // HELPER METHODS
-    // ===================================================
-    std::uint16_t calculate_checksum(const Header* header, const void* data, unsigned int size);
-
-    // ===================================================
-    // PTP PRIVATE METHODS - Defined in .cpp
-    // ===================================================
-
-    /**
-     * PTP master thread function (RSU only)
-     * Periodically broadcasts 2 consecutive SYNC messages
-     */
-    void ptp_master_thread_func();
-
-    /**
-     * PTP receiver thread function (both master and slave)
-     * Receives and processes incoming PTP messages
-     */
-    void ptp_receiver_thread_func();
-
-    /**
-     * Adjust kernel system clock (requires root privileges)
-     * @param offset_us Offset in microseconds to adjust
-     * @return true if successful, false if failed (no permissions)
-     */
-    bool adjust_kernel_clock(int64_t offset_us);
-
-    /**
-     * Update PTP metrics (jitter, drift rate) based on offset history
-     * Should be called after each offset calculation
-     */
-    void update_metrics();
-
-    /**
-     * Get local (uncorrected) timestamp
-     * @return Current time in microseconds
-     */
-    static uint64_t get_local_timestamp_us();
-
-    // ===================================================
-    // IPC PRIVATE METHODS
-    // ===================================================
-
-    /**
-     * IPC receiver thread function (Gateway only)
-     * Reads from IPC ring buffer (Components→Gateway) and forwards to network
-     */
-    void ipc_receiver_thread_func();
-
-    /**
-     * Network → IPC receiver thread (Gateway only)
-     * Consumes frames from NIC observer queue and writes to IPC (Gateway→Components)
-     */
-    void network_to_ipc_thread_func();
-
-    // ===================================================
-    // P6: SECURITY AND GROUP MANAGEMENT PRIVATE METHODS
-    // ===================================================
-
-    /**
-     * Member timeout thread function (RSU only)
-     * Periodically checks for inactive members and removes them after 10s timeout
-     */
-    void member_timeout_thread_func();
-
-    // ===================================================
-    // OBSERVER CALLBACK - Inherited from base class
-    // The base class update() queues buffers for receive() to consume
-    // ==================================================
-
-    // ===================================================
-    // PTP STATE (2-message algorithm)
-    // ===================================================
-    struct PTPState {
-        std::atomic<bool> is_master;           // True if this is RSU (master)
-        std::atomic<int64_t> clock_offset;     // Offset to add to local time (microseconds)
-        std::atomic<uint64_t> last_sync_time;  // Last successful sync timestamp
-        std::atomic<uint32_t> sync_period_us;  // How often to sync (for master)
-        std::atomic<bool> adjust_kernel;       // If true, adjust system clock (needs root)
-        std::atomic<bool> is_synchronized;     // True after first offset calculation
-        std::atomic<int64_t> jitter_us;        // Jitter in microseconds
-        std::atomic<int64_t> drift_rate_ppm;   // Clock drift rate in parts per million
-        std::mutex ptp_mutex;                  // Mutex for PTP operations
-
-        // Para slave: armazenar timestamps das 2 mensagens
-        uint64_t msg1_t1;      // T1 da MSG1 (master send)
-        uint64_t msg1_t2;      // T2 da MSG1 (slave receive)
-        uint64_t msg2_t4;      // T4 da MSG2 (master send)
-        uint64_t msg2_t3;      // T3 da MSG2 (slave receive)
-        bool msg1_received;    // Flag indicating MSG1 was received
-
-        std::vector<int64_t> offset_history;  // Last 100 offsets for metrics
-
-        PTPState()
-            : is_master(false), clock_offset(0), last_sync_time(0),
-              sync_period_us(1000000), adjust_kernel(false), is_synchronized(false),
-              jitter_us(0), drift_rate_ppm(0),
-              msg1_t1(0), msg1_t2(0), msg2_t4(0), msg2_t3(0), msg1_received(false) {}
-    };
-
-private:
-    NIC* _nic;
-    unsigned int _local_port;
-    uint32_t _origin;  // Origin ID for PTP messages
-
-    // PTP state and threads
-    PTPState _ptp_state;
-    std::thread _ptp_master_thread;    // For RSU: broadcasts 2 consecutive sync messages
-    std::thread _ptp_receiver_thread;  // For all: receives and processes PTP messages
-    std::atomic<bool> _ptp_running;    // Flag to control PTP threads
-
-    // IPC state and threads
-    std::thread _ipc_receiver_thread;  // For Gateway: reads IPC and notifies observers
-    std::atomic<bool> _ipc_running;    // Flag to control IPC thread
-    std::thread _net_to_ipc_thread;    // For Gateway: reads NIC and writes to IPC
-
-    // P6: Group management state and threads
-    GroupManager _group_manager;              // Group and security manager
-    std::thread _member_timeout_thread;       // For RSU: checks member timeouts
-    std::atomic<bool> _timeout_running;       // Flag to control timeout thread
-};
-
-// ===================================================
-// IPC METHOD IMPLEMENTATIONS (Inline)
-// ===================================================
-
-template <typename NIC>
-void Protocol<NIC>::init_ipc()
-{
-    Debug::log("[Protocol::init_ipc] Initializing IPC shared memory");
-
-    // Inicializa IPC (cria shared memory e eventfds)
-    IPC::initialize();
-
-    Debug::log("[Protocol::init_ipc] Starting IPC receiver thread");
-
-    _ipc_running = true;
-    _ipc_receiver_thread = std::thread(&Protocol::ipc_receiver_thread_func, this);
-
-    Debug::log("[Protocol::init_ipc] Starting Network→IPC thread");
-    _net_to_ipc_thread = std::thread(&Protocol::network_to_ipc_thread_func, this);
-}
-
-template <typename NIC>
-void Protocol<NIC>::stop_ipc()
-{
-    Debug::log("[Protocol::stop_ipc] Stopping IPC receiver thread");
-
-    _ipc_running = false;
-
-    // Acorda quem estiver bloqueado em ObserverBase::updated()
-    _nic->interrupt_observers(PROTOCOL_NUMBER);
-
-    if (_ipc_receiver_thread.joinable()) {
-        _ipc_receiver_thread.join();
-    }
-
-    if (_net_to_ipc_thread.joinable()) {
-        _net_to_ipc_thread.join();
-    }
-
-    // Limpa IPC (remove shared memory)
-    IPC::cleanup();
-}
-
-template <typename NIC>
-void Protocol<NIC>::ipc_receiver_thread_func()
-{
-    Debug::log("[Protocol::ipc_receiver_thread_func] IPC receiver thread started");
-
-    while (_ipc_running) {
-        uint16_t src_port, dst_port;
-        uint8_t buffer[IPC::MTU];
-
-        // Bloqueia até mensagem chegar (via ring buffer Components→Gateway)
-        int bytes = IPC::gateway_receive(&src_port, &dst_port, buffer, IPC::MTU);
-
-        if (bytes > 0 && _ipc_running) {
-            Debug::log("[Protocol::ipc_receiver_thread_func] Received ", bytes, " bytes from port ", src_port, " to port ", dst_port);
-
-            // Encaminhar para a rede
-            NIC_Address self_mac = _nic->address();
-            Address from(self_mac, static_cast<unsigned int>(src_port));
-
-            // to: Broadcast (FF:FF:FF:FF:FF:FF, porta=0xFF) ou unicast intra-VM (MAC local, porta específica)
-            Address to;
-            if (dst_port == 0xFF || dst_port == 255 || dst_port == 0xFFFF) {
-                NIC_Address broadcast_mac{{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}};
-                to = Address(broadcast_mac, 0xFF);
-            } else {
-                to = Address(self_mac, static_cast<unsigned int>(dst_port));
-            }
-
-            int sent = this->send_impl(from, to, buffer, static_cast<unsigned int>(bytes));
-            Debug::log("[Protocol::ipc_receiver_thread_func] Forwarded to network: ", sent, " bytes");
+    int send(const Address& from, const Address& to, const void* data, unsigned int size, MsgType msg_type)
+    {
+        // Validate payload size against protocol MTU
+        if (size > MTU) {
+            Debug::log("[Protocol] send(): size ", size, " > MTU ", MTU);
+            return -1;
         }
+
+        // Monta header do protocolo com portas virtuais
+        std::uint8_t my_quadrant = _nic->get_quadrant();
+        Header header(static_cast<std::uint16_t>(from.port),
+                    static_cast<std::uint16_t>(to.port),
+                    static_cast<std::uint16_t>(size),
+                    my_quadrant,
+                    msg_type);
+
+        // Monta payload: Header + Data
+        unsigned int total_size = sizeof(Header) + size;
+        std::uint8_t payload[total_size];
+
+        std::memcpy(payload, &header, sizeof(Header));
+        if (size > 0) {
+            std::memcpy(payload + sizeof(Header), data, size);
+        }
+
+        Debug::log("[Protocol] SEND src_port=", header.src_port,
+                " dst_port=", header.dst_port, " size=", size);
+
+        int sent = _nic->send(from.paddr, to.paddr, PROTOCOL_NUMBER, payload, total_size);
+        Debug::log("[Protocol] SEND result bytes=", sent);
+        return sent;
     }
 
-    Debug::log("[Protocol::ipc_receiver_thread_func] IPC receiver thread stopped");
-}
-
-template <typename NIC>
-void Protocol<NIC>::network_to_ipc_thread_func()
-{
-    Debug::log("[Protocol::network_to_ipc_thread_func] Network→IPC thread started");
-
-    while (_ipc_running) {
-        // Aguarda frame do NIC para este protocolo
+    int receive(Address* from, void* data, unsigned int size, unsigned int local_port)
+    {
         BufferType* buf = ObserverBase::updated();
         if (!buf) {
-            // Interrompido; pequena pausa para evitar busy-loop
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            continue;
+            return -1;
         }
 
         NIC_Address src_mac, dst_mac;
         std::uint8_t frame_payload[1500];
 
         int frame_size = _nic->receive(buf, &src_mac, &dst_mac, frame_payload, sizeof(frame_payload));
-        _nic->free(buf);
 
         if (frame_size < static_cast<int>(sizeof(Header))) {
-            Debug::log("[Protocol::network_to_ipc_thread_func] Frame too small, ignoring");
-            continue;
+            Debug::log("[Protocol] receive(): frame too small");
+            _nic->free(buf);
+            return -1;
         }
 
         Header header;
         std::memcpy(&header, frame_payload, sizeof(Header));
 
         unsigned int payload_size = header.size;
-        unsigned int available = static_cast<unsigned int>(frame_size - sizeof(Header));
-        if (payload_size > available) {
-            payload_size = available;
-        }
-        if (payload_size > IPC::MTU) {
-            payload_size = IPC::MTU;
+        if (payload_size > size) {
+            payload_size = size;
         }
 
-        int written = IPC::gateway_send(
-            header.src_port,
-            header.dst_port,
-            frame_payload + sizeof(Header),
-            payload_size
-        );
+        if (payload_size > 0) {
+            std::memcpy(data, frame_payload + sizeof(Header), payload_size);
+        }
 
-        Debug::log("[Protocol::network_to_ipc_thread_func] Delivered to IPC dst_port=",
-                   header.dst_port, " bytes=", written);
-    }
+        if (from) {
+            from->paddr = src_mac;
+            from->port = header.src_port;
+        }
 
-    Debug::log("[Protocol::network_to_ipc_thread_func] Network→IPC thread stopped");
-}
+        Debug::log("[Protocol] DELIVER src_port=", header.src_port,
+                " dst_port=", header.dst_port, " payload_size=", payload_size);
 
-// ===================================================
-// CORE PROTOCOL METHOD IMPLEMENTATIONS
-// ===================================================
-
-template <typename NIC>
-int Protocol<NIC>::send_impl(const Address& from, const Address& to, const void* data, unsigned int size, MessageType msg_type)
-{
-    // Validate payload size against protocol MTU
-    if (size > MTU) {
-        Debug::log("[Protocol] send(): size ", size, " > MTU ", MTU);
-        return -1;
-    }
-
-    // Monta header do protocolo com portas virtuais
-    std::uint8_t my_quadrant = _nic->get_quadrant();
-    Header header(static_cast<std::uint16_t>(from.port),
-                 static_cast<std::uint16_t>(to.port),
-                 static_cast<std::uint16_t>(size),
-                 my_quadrant,
-                 msg_type);
-
-    header.checksum = calculate_checksum(&header, data, size);
-
-    // Monta payload: Header + Data
-    unsigned int total_size = sizeof(Header) + size;
-    std::uint8_t payload[total_size];
-
-    std::memcpy(payload, &header, sizeof(Header));
-    if (size > 0) {
-        std::memcpy(payload + sizeof(Header), data, size);
-    }
-
-    Debug::log("[Protocol] SEND src_port=", header.src_port,
-               " dst_port=", header.dst_port, " size=", size);
-
-    int sent = _nic->send(from.paddr, to.paddr, PROTOCOL_NUMBER, payload, total_size);
-    Debug::log("[Protocol] SEND result bytes=", sent);
-    return sent;
-}
-
-template <typename NIC>
-int Protocol<NIC>::receive_impl(Address* from, void* data, unsigned int size, unsigned int local_port)
-{
-    BufferType* buf = ObserverBase::updated();
-    if (!buf) {
-        return -1;
-    }
-
-    NIC_Address src_mac, dst_mac;
-    std::uint8_t frame_payload[1500];
-
-    int frame_size = _nic->receive(buf, &src_mac, &dst_mac, frame_payload, sizeof(frame_payload));
-
-    if (frame_size < static_cast<int>(sizeof(Header))) {
-        Debug::log("[Protocol] receive(): frame too small");
         _nic->free(buf);
-        return -1;
+        return static_cast<int>(payload_size);
     }
 
-    Header header;
-    std::memcpy(&header, frame_payload, sizeof(Header));
-
-    unsigned int payload_size = header.size;
-    if (payload_size > size) {
-        payload_size = size;
+    void attach_impl()
+    {
+        _nic->attach(static_cast<typename NIC::Observer*>(this), PROTOCOL_NUMBER);
+        Debug::log("[Protocol] Attached to NIC for protocol 0x",
+                std::hex, PROTOCOL_NUMBER, std::dec);
     }
 
-    if (payload_size > 0) {
-        std::memcpy(data, frame_payload + sizeof(Header), payload_size);
+    void detach_impl()
+    {
+        _nic->detach(static_cast<typename NIC::Observer*>(this), PROTOCOL_NUMBER);
     }
 
-    if (from) {
-        from->paddr = src_mac;
-        from->port = header.src_port;
+    // ===================================================
+    // PTP (Precision Time Protocol) - SLAVE SIDE
+    // ===================================================
+    // PTP Master é responsabilidade da RSU
+    // Protocol apenas processa mensagens PTP recebidas no receive()
+
+    uint64_t get_sync_timestamp_us() const {
+        uint64_t local_time = get_local_timestamp_us();
+        int64_t offset = _ptp_state.clock_offset.load();
+        return local_time + offset;
     }
 
-    Debug::log("[Protocol] DELIVER src_port=", header.src_port,
-               " dst_port=", header.dst_port, " payload_size=", payload_size);
-
-    _nic->free(buf);
-    return static_cast<int>(payload_size);
-}
-
-template <typename NIC>
-void Protocol<NIC>::attach_impl()
-{
-    _nic->attach(static_cast<typename NIC::Observer*>(this), PROTOCOL_NUMBER);
-    Debug::log("[Protocol] Attached to NIC for protocol 0x",
-               std::hex, PROTOCOL_NUMBER, std::dec);
-}
-
-template <typename NIC>
-void Protocol<NIC>::detach_impl()
-{
-    _nic->detach(static_cast<typename NIC::Observer*>(this), PROTOCOL_NUMBER);
-}
-
-template <typename NIC>
-std::uint16_t Protocol<NIC>::calculate_checksum(const Header* header, const void* data, unsigned int size)
-{
-    std::uint16_t sum = 0;
-
-    // Soma header (exceto checksum)
-    sum += header->src_port + header->dst_port + header->size;
-
-    // Soma dados
-    const std::uint8_t* bytes = static_cast<const std::uint8_t*>(data);
-    for (unsigned int i = 0; i < size; ++i) {
-        sum += bytes[i];
+    int64_t get_clock_offset() const {
+        return _ptp_state.clock_offset.load();
     }
 
-    return sum;
-}
-
-// ===================================================
-// PTP (Precision Time Protocol) IMPLEMENTATION
-// ===================================================
-
-template <typename NIC>
-uint64_t Protocol<NIC>::get_local_timestamp_us()
-{
-    auto now = std::chrono::system_clock::now();
-    auto duration = now.time_since_epoch();
-    return std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
-}
-
-template <typename NIC>
-uint64_t Protocol<NIC>::get_sync_timestamp_us() const
-{
-    uint64_t local_time = get_local_timestamp_us();
-    int64_t offset = _ptp_state.clock_offset.load();
-    return local_time + offset;
-}
-
-template <typename NIC>
-void Protocol<NIC>::init_ptp_master(uint32_t sync_period_us, bool adjust_kernel_clock)
-{
-    _ptp_state.is_master = true;
-    _ptp_state.sync_period_us = sync_period_us;
-    _ptp_state.adjust_kernel = adjust_kernel_clock;
-    _ptp_running = true;
-
-    Debug::log("[Protocol] PTP Master initialized (sync_period=", sync_period_us, "us, adjust_kernel=", adjust_kernel_clock, ")");
-
-    // Start master thread and receiver thread
-    _ptp_master_thread = std::thread(&Protocol::ptp_master_thread_func, this);
-    _ptp_receiver_thread = std::thread(&Protocol::ptp_receiver_thread_func, this);
-}
-
-template <typename NIC>
-void Protocol<NIC>::init_ptp_slave(uint32_t max_drift_us, bool adjust_kernel_clock)
-{
-    _ptp_state.is_master = false;
-    _ptp_state.adjust_kernel = adjust_kernel_clock;
-    _ptp_running = true;
-
-    Debug::log("[Protocol] PTP Slave initialized (2-message algorithm, adjust_kernel=", adjust_kernel_clock, ")");
-
-    // Start only receiver thread (slave passively receives 2 messages and calculates offset)
-    _ptp_receiver_thread = std::thread(&Protocol::ptp_receiver_thread_func, this);
-}
-
-template <typename NIC>
-void Protocol<NIC>::stop_ptp()
-{
-    _ptp_running = false;
-
-    // Acorda receptor bloqueado
-    _nic->interrupt_observers(PROTOCOL_NUMBER);
-
-    if (_ptp_master_thread.joinable()) {
-        _ptp_master_thread.join();
-    }
-    if (_ptp_receiver_thread.joinable()) {
-        _ptp_receiver_thread.join();
+    bool is_synchronized() const {
+        return _ptp_state.is_synchronized.load();
     }
 
-    Debug::log("[Protocol] PTP stopped");
-}
+    // ===================================================
+    // COMMUNICATION THREADS (RSU or Car based on _is_rsu)
+    // ===================================================
 
-template <typename NIC>
-void Protocol<NIC>::ptp_master_thread_func()
-{
-    Debug::log("[Protocol] PTP Master thread started (2-message algorithm)");
+    void init_comm_threads()
+    {
+        Debug::log("[Protocol::init_comm_threads] Starting threads (is_rsu=", _is_rsu, ")");
 
-    while (_ptp_running) {
-        // Enviar MSG1 (seq=1) com T1
-        uint64_t t1 = get_local_timestamp_us();
-        PTPMessage msg1(1, _origin, t1);
+        if (_is_rsu) {
+            // RSU: usa threads de RSU
+            _receiver_running = true;
+            _receiver_thread = std::thread(&Protocol::rsu_receiver_thread_func, this);
+            _sender_thread = std::thread(&Protocol::rsu_sender_thread_func, this);
+        } else {
+            // Car: usa threads de IPC
+            Debug::log("[Protocol::init_comm_threads] Initializing IPC shared memory");
+            IPC::initialize();
 
-        uint8_t buffer1[PTPMessage::serialized_size()];
-        msg1.serialize(buffer1);
-
-        NIC_Address broadcast{{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}};
-        Address broadcast_addr(broadcast, 0);
-        Address from_addr(_nic->address(), 0);
-
-        send_impl(from_addr, broadcast_addr, buffer1, PTPMessage::serialized_size());
-        uint64_t t1_copy = t1;  // Copy to avoid binding issues
-        Debug::log("[Protocol] PTP: Sent MSG1 T1=", t1_copy);
-
-        // Pequeno delay para garantir ordem das mensagens
-        std::this_thread::sleep_for(std::chrono::microseconds(100));
-
-        // Enviar MSG2 (seq=2) com T4
-        uint64_t t4 = get_local_timestamp_us();
-        PTPMessage msg2(2, _origin, t4);
-
-        uint8_t buffer2[PTPMessage::serialized_size()];
-        msg2.serialize(buffer2);
-
-        send_impl(from_addr, broadcast_addr, buffer2, PTPMessage::serialized_size());
-        uint64_t t4_copy = t4;  // Copy to avoid binding issues
-        Debug::log("[Protocol] PTP: Sent MSG2 T4=", t4_copy);
-
-        // Aguardar próximo período de sincronização
-        uint32_t period = _ptp_state.sync_period_us.load();
-        std::this_thread::sleep_for(std::chrono::microseconds(period));
+            _ipc_running = true;
+            _ipc_to_network_thread = std::thread(&Protocol::ipc_to_network_thread_func, this);
+            _network_to_ipc_thread = std::thread(&Protocol::network_to_ipc_thread_func, this);
+        }
     }
 
-    Debug::log("[Protocol] PTP Master thread stopped");
-}
+    void stop_comm_threads()
+    {
+        Debug::log("[Protocol::stop_comm_threads] Stopping threads");
 
-template <typename NIC>
-void Protocol<NIC>::ptp_receiver_thread_func()
-{
-    Debug::log("[Protocol] PTP Receiver thread started (2-message algorithm)");
+        _nic->interrupt_observers(PROTOCOL_NUMBER);
 
-    while (_ptp_running) {
-        Address from;
-        uint8_t ptp_buffer[PTPMessage::serialized_size() + 16];
+        if (_is_rsu) {
+            _receiver_running = false;
 
-        int received = receive_impl(&from, ptp_buffer, sizeof(ptp_buffer), 0);
+            if (_receiver_thread.joinable()) {
+                _receiver_thread.join();
+            }
+            if (_sender_thread.joinable()) {
+                _sender_thread.join();
+            }
+        } else {
+            _ipc_running = false;
 
-        if (received > 0 && received >= static_cast<int>(PTPMessage::serialized_size())) {
-            uint64_t receive_time = get_local_timestamp_us();
+            if (_ipc_to_network_thread.joinable()) {
+                _ipc_to_network_thread.join();
+            }
+            if (_network_to_ipc_thread.joinable()) {
+                _network_to_ipc_thread.join();
+            }
 
-            PTPMessage msg;
-            msg.deserialize(ptp_buffer);
+            IPC::cleanup();
+        }
+    }
 
-            // Ignorar nossas próprias mensagens
-            if (msg.origin == _origin) {
+    // ===================================================
+    // SESSION KEY (recebida da RSU)
+    // ===================================================
+
+    /**
+     * Recebe e armazena session_key da RSU
+     * Chamado quando recebe MSG_KEYDIST
+     * TODO: Distribuir para Components via IPC
+     */
+    void receive_session_key(uint32_t session_key, Quadrant quadrant) {
+        _session_key = session_key;
+        Debug::log("[Protocol] Received session_key=0x",
+                   std::hex, session_key, std::dec,
+                   " from quadrant ", quadrant_str(quadrant));
+    }
+
+    uint32_t get_session_key() const { return _session_key; }
+
+private:
+    // ===================================================
+    // HELPER METHODS
+    // ===================================================
+
+    uint64_t get_local_timestamp_us() const {
+        auto now = std::chrono::system_clock::now();
+        auto duration = now.time_since_epoch();
+        return std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
+    }
+
+    // ===================================================
+    // IPC PRIVATE METHODS
+    // ===================================================
+
+    void ipc_to_network_thread_func()
+    {
+        Debug::log("[Protocol::ipc_to_network_thread_func] IPC→Network thread started");
+
+        while (_ipc_running) {
+            uint16_t src_port, dst_port;
+            uint8_t buffer[IPC::MTU];
+
+            // Bloqueia até mensagem chegar (via ring buffer Components→Gateway)
+            int bytes = IPC::gateway_receive(&src_port, &dst_port, buffer, IPC::MTU);
+
+            if (bytes > 0 && _ipc_running) {
+                // Só envia para rede se estiver sincronizado e no grupo
+                if (!_is_synced.load() || !_has_group.load()) {
+                    Debug::log("[Protocol::ipc_to_network_thread_func] Blocked (not synced/in group)");
+                    continue;
+                }
+
+                Debug::log("[Protocol::ipc_to_network_thread_func] Received ", bytes, " bytes from port ", src_port);
+
+                NIC_Address self_mac = _nic->address();
+                Address from(self_mac, static_cast<unsigned int>(src_port));
+
+                Address to;
+                if (dst_port == 0xFF || dst_port == 255 || dst_port == 0xFFFF) {
+                    NIC_Address broadcast_mac{{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}};
+                    to = Address(broadcast_mac, 0xFF);
+                } else {
+                    to = Address(self_mac, static_cast<unsigned int>(dst_port));
+                }
+
+                int sent = this->send(from, to, buffer, static_cast<unsigned int>(bytes), MSG_RESPONSE);
+                Debug::log("[Protocol::ipc_to_network_thread_func] Sent to network: ", sent, " bytes");
+            }
+        }
+
+        Debug::log("[Protocol::ipc_to_network_thread_func] IPC→Network thread stopped");
+    }
+
+    void network_to_ipc_thread_func()
+    {
+        Debug::log("[Protocol::network_to_ipc_thread_func] Network→IPC thread started");
+
+        while (_ipc_running) {
+            BufferType* buf = ObserverBase::updated();
+            if (!buf) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 continue;
             }
 
-            // SLAVES processam as 2 mensagens
-            if (!_ptp_state.is_master) {
-                std::lock_guard<std::mutex> lock(_ptp_state.ptp_mutex);
+            NIC_Address src_mac, dst_mac;
+            std::uint8_t frame_payload[1500];
 
-                if (msg.seq_num == 1) {
-                    // MSG1 recebida
-                    uint64_t t1_ts = msg.timestamp;  // Copy to avoid binding issues
-                    _ptp_state.msg1_t1 = t1_ts;  // T1 do master
-                    _ptp_state.msg1_t2 = receive_time;   // T2 do slave
-                    _ptp_state.msg1_received = true;
+            int frame_size = _nic->receive(buf, &src_mac, &dst_mac, frame_payload, sizeof(frame_payload));
 
-                    Debug::log("[Protocol] PTP: Received MSG1, T1=", t1_ts, " T2=", receive_time);
-
-                } else if (msg.seq_num == 2 && _ptp_state.msg1_received) {
-                    // MSG2 recebida (só processar se MSG1 já chegou)
-                    uint64_t t4_ts = msg.timestamp;  // Copy to avoid binding issues
-                    _ptp_state.msg2_t4 = t4_ts;  // T4 do master
-                    _ptp_state.msg2_t3 = receive_time;   // T3 do slave
-
-                    Debug::log("[Protocol] PTP: Received MSG2, T4=", t4_ts, " T3=", receive_time);
-
-                    // CALCULAR OFFSET: ((T2-T1) + (T3-T4)) / 2
-                    int64_t t1 = static_cast<int64_t>(_ptp_state.msg1_t1);
-                    int64_t t2 = static_cast<int64_t>(_ptp_state.msg1_t2);
-                    int64_t t4 = static_cast<int64_t>(_ptp_state.msg2_t4);
-                    int64_t t3 = static_cast<int64_t>(_ptp_state.msg2_t3);
-
-                    int64_t offset = ((t2 - t1) + (t3 - t4)) / 2;
-
-                    _ptp_state.clock_offset = offset;
-                    _ptp_state.last_sync_time = get_local_timestamp_us();
-                    _ptp_state.is_synchronized = true;  // Marca como sincronizado
-
-                    // Atualizar métricas
-                    update_metrics();
-
-                    // Ajustar kernel clock se habilitado
-                    if (_ptp_state.adjust_kernel.load()) {
-                        adjust_kernel_clock(offset);
-                    }
-
-                    Debug::log("[Protocol] PTP: Offset calculated = ", offset, "us (SYNCHRONIZED)");
-
-                    // Reset para próximo ciclo
-                    _ptp_state.msg1_received = false;
-                }
+            // Checa se houve troca de quadrante (antes de liberar buffer)
+            if (buf->quadrant_changed) {
+                handle_quadrant_change(buf->new_quadrant);
             }
-        } else if (received == -1) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+            _nic->free(buf);
+
+            if (frame_size < static_cast<int>(sizeof(Header))) {
+                Debug::log("[Protocol::network_to_ipc_thread_func] Frame too small, ignoring");
+                continue;
+            }
+
+            Header header;
+            std::memcpy(&header, frame_payload, sizeof(Header));
+
+            unsigned int payload_size = header.size;
+            unsigned int available = static_cast<unsigned int>(frame_size - sizeof(Header));
+            if (payload_size > available) {
+                payload_size = available;
+            }
+
+            uint8_t* payload = frame_payload + sizeof(Header);
+            MsgType msg_type = static_cast<MsgType>(header.msg_type);
+
+            switch (msg_type) {
+                case MSG_PTP: {
+                    // PTP precisa de 2 mensagens para calcular offset
+                    // Msg1: T1 (master), T2 (slave)
+                    // Msg2: T3 (master), T4 (slave)
+                    // offset = ((T2 - T1) + (T4 - T3)) / 2
+                    if (payload_size >= sizeof(uint64_t)) {
+                        uint64_t t_master;
+                        std::memcpy(&t_master, payload, sizeof(uint64_t));
+                        uint64_t t_slave = get_local_timestamp_us();
+
+                        if (!_ptp_state.has_first_msg.load()) {
+                            // Primeira mensagem: armazena T1 e T2
+                            _ptp_state.t1 = t_master;
+                            _ptp_state.t2 = t_slave;
+                            _ptp_state.has_first_msg.store(true);
+                            Debug::log("[Protocol] PTP msg1: T1=", t_master, " T2=", t_slave);
+                        } else {
+                            // Segunda mensagem: T3 e T4, calcula offset
+                            uint64_t t3 = t_master;
+                            uint64_t t4 = t_slave;
+
+                            // offset = ((T2 - T1) + (T4 - T3)) / 2
+                            int64_t diff1 = static_cast<int64_t>(_ptp_state.t2) - static_cast<int64_t>(_ptp_state.t1);
+                            int64_t diff2 = static_cast<int64_t>(t4) - static_cast<int64_t>(t3);
+                            int64_t offset = (diff1 + diff2) / 2;
+
+                            _ptp_state.clock_offset.store(offset);
+                            _ptp_state.is_synchronized.store(true);
+                            _ptp_state.has_first_msg.store(false);  // Reset para próximo ciclo
+                            _is_synced.store(true);
+
+                            Debug::log("[Protocol] PTP msg2: T3=", t3, " T4=", t4, " offset=", offset, "us");
+
+                            // Se sincronizou mas ainda não está no grupo, envia JOIN
+                            if (!_has_group.load()) {
+                                send_join();
+                            }
+                        }
+                    }
+                    break;
+                }
+
+                case MSG_KEYDIST: {
+                    // Extrai session_key do payload
+                    if (payload_size >= sizeof(uint32_t)) {
+                        uint32_t session_key;
+                        std::memcpy(&session_key, payload, sizeof(uint32_t));
+                        _session_key = session_key;
+                        _has_group.store(true);
+
+                        Debug::log("[Protocol] Received session_key=0x",
+                                   std::hex, session_key, std::dec);
+
+                        // Encaminha chave para Components via IPC (com msg_type)
+                        if (payload_size > IPC::MTU) payload_size = IPC::MTU;
+                        IPC::gateway_send(header.src_port, header.dst_port, payload, payload_size, MSG_KEYDIST);
+                    }
+                    break;
+                }
+
+                case MSG_RESPONSE:
+                case MSG_INTEREST:
+                    // Só encaminha para IPC se estiver sincronizado e no grupo
+                    if (_is_synced.load() && _has_group.load()) {
+                        if (payload_size > IPC::MTU) payload_size = IPC::MTU;
+                        IPC::gateway_send(header.src_port, header.dst_port, payload, payload_size, msg_type);
+                        Debug::log("[Protocol] Forwarded to IPC dst_port=", header.dst_port);
+                    } else {
+                        Debug::log("[Protocol] Blocked (not synced/in group)");
+                    }
+                    break;
+
+                case MSG_JOIN:
+                    // Carro não processa JOIN (é a RSU que processa)
+                    Debug::log("[Protocol] Ignoring MSG_JOIN (RSU responsibility)");
+                    break;
+
+                case MSG_SHUTDOWN:
+                    Debug::log("[Protocol] Received SHUTDOWN");
+                    _is_synced.store(false);
+                    _has_group.store(false);
+                    break;
+
+                default:
+                    Debug::log("[Protocol] Unknown msg_type=", header.msg_type);
+                    break;
+            }
         }
+
+        Debug::log("[Protocol::network_to_ipc_thread_func] Network→IPC thread stopped");
     }
 
-    Debug::log("[Protocol] PTP Receiver thread stopped");
-}
+    // ===================================================
+    // RSU THREAD FUNCTIONS
+    // ===================================================
 
-template <typename NIC>
-bool Protocol<NIC>::adjust_kernel_clock(int64_t offset_us)
-{
-    // Usar adjtime() para ajuste gradual (melhor que settimeofday)
-    // adjtime() não causa saltos temporais - ajusta gradualmente
-    struct timeval delta;
-    delta.tv_sec = offset_us / 1000000;
-    delta.tv_usec = offset_us % 1000000;
+    void rsu_receiver_thread_func()
+    {
+        Debug::log("[Protocol::rsu_receiver_thread_func] RSU receiver thread started");
 
-    // Se offset for negativo, precisamos ajustar os sinais
-    if (offset_us < 0) {
-        delta.tv_sec = -((-offset_us) / 1000000);
-        delta.tv_usec = -((-offset_us) % 1000000);
-    }
+        while (_receiver_running) {
+            BufferType* buf = ObserverBase::updated();
+            if (!buf) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                continue;
+            }
 
-    if (adjtime(&delta, nullptr) == 0) {
-        Debug::log("[Protocol] ✅ Kernel clock adjusted by ", offset_us, "us (gradual)");
-        return true;
-    } else {
-        // Provavelmente sem permissões root
-        Debug::log("[Protocol] ⚠️  Failed to adjust kernel clock: ", strerror(errno),
-                   " (need CAP_SYS_TIME or root)");
-        return false;
-    }
-}
+            NIC_Address src_mac, dst_mac;
+            std::uint8_t frame_payload[1500];
 
-template <typename NIC>
-void Protocol<NIC>::update_metrics()
-{
-    int64_t current_offset = _ptp_state.clock_offset.load();
+            int frame_size = _nic->receive(buf, &src_mac, &dst_mac, frame_payload, sizeof(frame_payload));
+            _nic->free(buf);
 
-    // Adicionar ao histórico
-    _ptp_state.offset_history.push_back(current_offset);
-    if (_ptp_state.offset_history.size() > 100) {
-        _ptp_state.offset_history.erase(_ptp_state.offset_history.begin());
-    }
+            if (frame_size < static_cast<int>(sizeof(Header))) {
+                continue;
+            }
 
-    // Calcular jitter (variação entre offsets consecutivos)
-    if (_ptp_state.offset_history.size() >= 2) {
-        size_t n = _ptp_state.offset_history.size();
-        int64_t diff = std::abs(_ptp_state.offset_history[n-1] - _ptp_state.offset_history[n-2]);
-        _ptp_state.jitter_us = diff;
-    }
+            Header header;
+            std::memcpy(&header, frame_payload, sizeof(Header));
 
-    // Calcular drift rate (aproximado, baseado em 10 últimas amostras)
-    if (_ptp_state.offset_history.size() >= 10) {
-        size_t n = _ptp_state.offset_history.size();
-        int64_t delta_offset = _ptp_state.offset_history[n-1] - _ptp_state.offset_history[n-10];
-        uint64_t delta_time = 10 * _ptp_state.sync_period_us.load();  // 10 períodos
+            MsgType msg_type = static_cast<MsgType>(header.msg_type);
+            uint64_t now = get_local_timestamp_us();
+            unsigned int payload_size = header.size;
+            uint8_t* payload = frame_payload + sizeof(Header);
 
-        if (delta_time > 0) {
-            // drift_rate_ppm = (delta_offset / delta_time) * 1000000
-            _ptp_state.drift_rate_ppm = (delta_offset * 1000000) / static_cast<int64_t>(delta_time);
+            switch (msg_type) {
+                case MSG_PTP: {
+                    // RSU Slave (origin != 0) processa PTP do Master (origin == 0)
+                    // Usado na fase de sincronização entre RSUs
+                    if (_origin != 0 && payload_size >= sizeof(uint64_t)) {
+                        uint64_t t_master;
+                        std::memcpy(&t_master, payload, sizeof(uint64_t));
+                        uint64_t t_slave = now;
+
+                        if (!_ptp_state.has_first_msg.load()) {
+                            _ptp_state.t1 = t_master;
+                            _ptp_state.t2 = t_slave;
+                            _ptp_state.has_first_msg.store(true);
+                            Debug::log("[Protocol/RSU] PTP msg1: T1=", t_master, " T2=", t_slave);
+                        } else {
+                            uint64_t t3 = t_master;
+                            uint64_t t4 = t_slave;
+
+                            int64_t diff1 = static_cast<int64_t>(_ptp_state.t2) - static_cast<int64_t>(_ptp_state.t1);
+                            int64_t diff2 = static_cast<int64_t>(t4) - static_cast<int64_t>(t3);
+                            int64_t offset = (diff1 + diff2) / 2;
+
+                            _ptp_state.clock_offset.store(offset);
+                            _ptp_state.is_synchronized.store(true);
+                            _ptp_state.has_first_msg.store(false);
+
+                            Debug::log("[Protocol/RSU] PTP msg2: T3=", t3, " T4=", t4,
+                                       " offset=", offset, "us - RSU SYNCHRONIZED");
+                        }
+                    }
+                    break;
+                }
+
+                case MSG_JOIN: {
+                    Debug::log("[Protocol/RSU] Received JOIN from quadrant=", static_cast<int>(header.quadrant));
+
+                    if (_rsu) {
+                        Quadrant sender_quad = static_cast<Quadrant>(header.quadrant);
+                        _rsu->add_member(src_mac.bytes, sender_quad, now);
+                        rsu_send_keydist(src_mac);
+                    }
+                    break;
+                }
+
+                case MSG_RESPONSE:
+                case MSG_INTEREST:
+                    if (_rsu) {
+                        _rsu->update_member(src_mac.bytes, now);
+                    }
+                    Debug::log("[Protocol/RSU] Received data msg_type=", static_cast<int>(msg_type));
+                    break;
+
+                default:
+                    break;
+            }
         }
-    }
-}
 
-// ===================================================
-// P6: SECURITY AND GROUP MANAGEMENT IMPLEMENTATION
-// ===================================================
-
-template <typename NIC>
-void Protocol<NIC>::send_join(Quadrant quadrant)
-{
-    // JOIN: Header has msg_type=MSG_JOIN and quadrant, no payload needed
-    NIC_Address broadcast_mac{{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}};
-    Address broadcast_addr(broadcast_mac, 0);
-    Address from_addr(_nic->address(), 0);
-
-    send_impl(from_addr, broadcast_addr, nullptr, 0, MSG_JOIN);
-
-    Debug::log("[Protocol] Sent JOIN to quadrant ", quadrant_str(quadrant));
-}
-
-template <typename NIC>
-void Protocol<NIC>::handle_join(const Header& header, const Address& sender)
-{
-    if (!_group_manager.is_leader()) {
-        return;  // Only RSUs process JOIN
+        Debug::log("[Protocol::rsu_receiver_thread_func] RSU receiver thread stopped");
     }
 
-    Quadrant quad = static_cast<Quadrant>(header.quadrant);
-    Debug::log("[Protocol] Received JOIN from port=", sender.port,
-               " quadrant=", quadrant_str(quad));
+    void rsu_sender_thread_func()
+    {
+        Debug::log("[Protocol::rsu_sender_thread_func] RSU sender thread started");
 
-    // Add member to group (use sender port as origin)
-    uint64_t now = get_sync_timestamp_us();
-    _group_manager.add_member(static_cast<uint32_t>(sender.port), quad, now);
+        uint64_t last_ptp_time = 0;
+        uint64_t last_timeout_check = 0;
 
-    // Send KEY_DISTRIBUTION in response
-    send_key_distribution(quad);
-}
+        while (_receiver_running) {
+            uint64_t now = get_local_timestamp_us();
 
-template <typename NIC>
-void Protocol<NIC>::send_key_distribution(Quadrant quadrant)
-{
-    uint32_t session_key = _group_manager.get_session_key();
+            // Envia PTP periodicamente (2 mensagens)
+            uint64_t elapsed_ptp = (now - last_ptp_time) / 1000;  // ms
+            if (elapsed_ptp >= _rsu_ptp_interval_ms) {
+                rsu_send_ptp();
+                last_ptp_time = now;
+            }
 
-    // KEY_DISTRIBUTION: Header has msg_type, payload is session_key (4 bytes)
-    NIC_Address broadcast_mac{{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}};
-    Address broadcast_addr(broadcast_mac, 0);
-    Address from_addr(_nic->address(), 0);
+            // Checa timeouts a cada segundo
+            uint64_t elapsed_timeout = (now - last_timeout_check) / 1000000;  // segundos
+            if (elapsed_timeout >= 1 && _rsu) {
+                _rsu->check_timeouts(now);
+                last_timeout_check = now;
+            }
 
-    send_impl(from_addr, broadcast_addr, &session_key, sizeof(session_key), MSG_KEY_DISTRIBUTION);
+            // Sleep curto para não consumir CPU
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
 
-    Debug::log("[Protocol] Sent KEY_DISTRIBUTION for quadrant ", quadrant_str(quadrant),
-               " session_key=0x", std::hex, session_key, std::dec);
-}
-
-template <typename NIC>
-void Protocol<NIC>::handle_key_distribution(const Header& header, const void* payload, unsigned int payload_size)
-{
-    if (payload_size < sizeof(uint32_t)) {
-        Debug::log("[Protocol] KEY_DISTRIBUTION payload too small");
-        return;
+        Debug::log("[Protocol::rsu_sender_thread_func] RSU sender thread stopped");
     }
 
-    uint32_t session_key;
-    std::memcpy(&session_key, payload, sizeof(session_key));
+    void rsu_send_ptp()
+    {
+        // PTP: envia 2 mensagens com timestamps
+        // Msg1: T1 (master timestamp)
+        // Msg2: T3 (master timestamp)
+        // Carro calcula offset usando T1, T2 (recepção msg1), T3, T4 (recepção msg2)
+        //
+        // RSU0 (origin=0): usa tempo local (é referência absoluta)
+        // RSU1-3 (origin!=0): usa tempo sincronizado (já corrigido com offset de RSU0)
 
-    Quadrant quad = static_cast<Quadrant>(header.quadrant);
+        NIC_Address self_mac = _nic->address();
+        NIC_Address broadcast_mac{{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}};
 
-    Debug::log("[Protocol] Received KEY_DISTRIBUTION quadrant=", quadrant_str(quad),
-               " session_key=0x", std::hex, session_key, std::dec);
+        Address from(self_mac, 0);
+        Address to(broadcast_mac, 0xFF);
 
-    // Store session key in GroupManager
-    _group_manager.set_session_key(session_key);
+        // Msg1: T1 (usa tempo sincronizado se RSU slave, senão tempo local)
+        uint64_t t1 = (_origin == 0) ? get_local_timestamp_us() : get_sync_timestamp_us();
+        this->send(from, to, &t1, sizeof(t1), MSG_PTP);
 
-    Debug::log("[Protocol] Authenticated in quadrant ", quadrant_str(quad));
-}
+        // Pequeno delay entre mensagens
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
-template <typename NIC>
-void Protocol<NIC>::init_member_timeout_thread()
-{
-    if (!_group_manager.is_leader()) {
-        Debug::log("[Protocol] Not RSU, skipping member timeout thread");
-        return;
+        // Msg2: T3
+        uint64_t t3 = (_origin == 0) ? get_local_timestamp_us() : get_sync_timestamp_us();
+        this->send(from, to, &t3, sizeof(t3), MSG_PTP);
+
+        Debug::log("[Protocol/RSU] Sent PTP T1=", t1, " T3=", t3,
+                   (_origin == 0) ? " (MASTER)" : " (synced)");
     }
 
-    _timeout_running = true;
-    _member_timeout_thread = std::thread(&Protocol::member_timeout_thread_func, this);
-    Debug::log("[Protocol] Started member timeout thread");
-}
+    void rsu_send_keydist(const NIC_Address& target_mac)
+    {
+        if (!_rsu) return;
 
-template <typename NIC>
-void Protocol<NIC>::stop_member_timeout_thread()
-{
-    _timeout_running = false;
+        NIC_Address self_mac = _nic->address();
 
-    if (_member_timeout_thread.joinable()) {
-        _member_timeout_thread.join();
+        Address from(self_mac, 0);
+        Address to(target_mac, 0);  // Unicast para o carro que fez JOIN
+
+        uint32_t session_key = _rsu->get_session_key();
+        this->send(from, to, &session_key, sizeof(session_key), MSG_KEYDIST);
+
+        Debug::log("[Protocol/RSU] Sent KEYDIST to car session_key=0x",
+                   std::hex, session_key, std::dec);
     }
 
-    Debug::log("[Protocol] Member timeout thread stopped");
-}
+    // ===================================================
+    // QUADRANT CHANGE HANDLING
+    // ===================================================
 
-template <typename NIC>
-void Protocol<NIC>::member_timeout_thread_func()
-{
-    Debug::log("[Protocol] Member timeout thread started (RSU)");
+    void handle_quadrant_change(Quadrant new_quadrant)
+    {
+        Debug::log("[Protocol] Quadrant change detected: ", quadrant_str(_current_quadrant),
+                   " -> ", quadrant_str(new_quadrant));
 
-    while (_timeout_running) {
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+        // Bloqueia comunicação
+        _is_synced.store(false);
+        _has_group.store(false);
 
-        if (!_timeout_running) break;
+        // Reset PTP state para nova RSU
+        _ptp_state.has_first_msg.store(false);
+        _ptp_state.is_synchronized.store(false);
 
-        uint64_t now = get_sync_timestamp_us();
-        _group_manager.check_timeouts(now);
+        // Atualiza quadrante atual
+        _current_quadrant = new_quadrant;
+
+        // Aguarda PTP da nova RSU (processado no switch)
+        // Após 2 msgs PTP, MSG_PTP handler envia JOIN automaticamente
     }
 
-    Debug::log("[Protocol] Member timeout thread stopped");
-}
+    void send_join()
+    {
+        Debug::log("[Protocol] Sending JOIN to quadrant ", quadrant_str(_current_quadrant));
 
+        NIC_Address self_mac = _nic->address();
+        NIC_Address broadcast_mac{{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}};
+
+        Address from(self_mac, 0);
+        Address to(broadcast_mac, 0xFF);
+
+        // Payload vazio para JOIN (header já contém quadrant)
+        this->send(from, to, nullptr, 0, MSG_JOIN);
+    }
+
+    // ===================================================
+    // PTP STATE (apenas para slave - recebe offset do master)
+    // ===================================================
+    struct PTPState {
+        std::atomic<int64_t> clock_offset{0};      // Offset to add to local time
+        std::atomic<bool> is_synchronized{false};  // True after receiving sync from RSU
+        std::atomic<bool> has_first_msg{false};    // True after receiving first PTP msg
+        uint64_t t1{0};                            // Master timestamp from first msg
+        uint64_t t2{0};                            // Slave timestamp when first msg received
+
+        PTPState() = default;
+    };
+
+private:
+    NIC* _nic;
+    unsigned int _local_port;
+    uint32_t _origin;
+
+    // PTP state (slave only - receives sync from RSU)
+    PTPState _ptp_state;
+
+    // Session key (received from RSU)
+    uint32_t _session_key{0};
+
+    // RSU threads
+    std::thread _receiver_thread;
+    std::thread _sender_thread;
+    std::atomic<bool> _receiver_running{false};
+
+    // IPC state and threads (Car only)
+    std::thread _ipc_to_network_thread;
+    std::thread _network_to_ipc_thread;
+    std::atomic<bool> _ipc_running{false};
+
+    // Sync/Group flags (car must be synced and in group before sending)
+    std::atomic<bool> _is_synced{false};
+    std::atomic<bool> _has_group{false};
+
+    // RSU mode
+    bool _is_rsu;
+
+    // Current quadrant (Car only - for detecting quadrant changes)
+    Quadrant _current_quadrant{QUADRANT_NONE};
+
+    // RSU-specific members
+    RSU* _rsu{nullptr};                  // Ponteiro para classe RSU (member management, keys, etc)
+    uint32_t _rsu_ptp_interval_ms{1000}; // Intervalo entre envios de PTP
+};

@@ -3,15 +3,19 @@
  *
  * Topology:
  * - 4 RSUs (VM0-VM3): one per quadrant (NORTH, SOUTH, EAST, WEST)
- * - 5 Vehicles (VM4-VM8): migrate between quadrants
+ * - N Vehicles (VM4+): distributed across quadrants
  *
- * Features:
- * - PTP clock synchronization
- * - Group management with quadrants
- * - JOIN/KEY_DISTRIBUTION protocol
- * - MAC authentication for INTEREST/RESPONSE
- * - Member timeout detection (10s)
- * - Quadrant migration simulation
+ * Architecture:
+ * - RSU: NIC + Protocol (RSU mode)
+ * - Vehicle: Gateway (NIC + Protocol + IPC) + Component (forked process)
+ *
+ * Flow:
+ * 1. RSUs start and synchronize PTP (RSU0 is Master)
+ * 2. RSUs move to their quadrants
+ * 3. Vehicles start: Gateway forks Component process
+ * 4. Vehicles: PTP sync -> JOIN -> receive KEYDIST -> Components exchange INTEREST/RESPONSE
+ * 5. NIC rotates quadrants for vehicles
+ * 6. Run for TEST_DURATION_S seconds
  */
 
 #include <iostream>
@@ -21,298 +25,346 @@
 #include <cstdlib>
 #include <chrono>
 #include <thread>
+#include <atomic>
+#include <sys/wait.h>
 
-#include "../../includes/component.h"
-#include "../../includes/communicator.h"
 #include "../../includes/protocol.h"
 #include "../../includes/nic.h"
 #include "../../includes/raw_socket_engine.h"
 #include "../../includes/shared_memory_engine.h"
-#include "../../includes/group_manager.h"
-
-using InterVMNIC = NIC<RawSocketEngine, SharedMemoryEngine>;
-using InterVMProtocol = Protocol<InterVMNIC>;
-using InterVMCommunicator = Communicator<InterVMProtocol>;
-using InterVMComponent = Component<InterVMCommunicator>;
-
-// Helper: get local timestamp
-uint64_t get_local_timestamp_us()
-{
-    auto now = std::chrono::system_clock::now();
-    auto duration = now.time_since_epoch();
-    return std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
-}
-
-// Barreira de sincronização
-void sync_barrier(int num_peers)
-{
-    std::cout << "🔄 Sync barrier: waiting " << num_peers << " peers..." << std::endl;
-    std::this_thread::sleep_for(std::chrono::milliseconds(2000));  // 2s for all VMs to start
-    std::cout << "✅ Sync barrier passed" << std::endl;
-}
+#include "../../includes/rsu.h"
+#include "../../includes/ipc.h"
 
 // =============================================================================
-// RSU FUNCTIONS (VM0-VM3)
+// TEST CONFIGURATION
 // =============================================================================
 
-void rsu_vm(int vm_id, Quadrant quadrant, uint32_t session_key)
-{
-    const char* quadrant_names[] = {"NONE", "NORTH", "SOUTH", "EAST", "WEST"};
+static constexpr int NUM_RSUS = 4;
+static constexpr int NUM_VEHICLES = 10;
+static constexpr int TOTAL_VMS = NUM_RSUS + NUM_VEHICLES;  // 14 VMs
 
+static constexpr int TEST_DURATION_S = 45;
+static constexpr int RSU_SYNC_PHASE_S = 5;
+static constexpr int PTP_INTERVAL_MS = 1000;
+
+// =============================================================================
+// TYPE ALIASES
+// =============================================================================
+
+using MyNIC = NIC<RawSocketEngine, SharedMemoryEngine>;
+using MyProtocol = Protocol<MyNIC>;
+
+// =============================================================================
+// HELPER FUNCTIONS
+// =============================================================================
+
+const char* quadrant_name(Quadrant q) {
+    switch (q) {
+        case QUADRANT_NORTH: return "NORTH";
+        case QUADRANT_SOUTH: return "SOUTH";
+        case QUADRANT_EAST:  return "EAST";
+        case QUADRANT_WEST:  return "WEST";
+        default: return "NONE";
+    }
+}
+
+void print_header(int vm_id, const char* role, Quadrant quadrant) {
     std::cout << "========================================" << std::endl;
-    std::cout << "   VM" << vm_id << ": RSU " << quadrant_names[quadrant]
-              << " (Quadrant " << (int)quadrant << ")" << std::endl;
+    std::cout << "   VM" << vm_id << ": " << role << std::endl;
+    std::cout << "   Quadrant: " << quadrant_name(quadrant) << std::endl;
     std::cout << "========================================" << std::endl;
     std::cout << "PID: " << getpid() << std::endl;
-    std::cout << "Session Key: 0x" << std::hex << session_key << std::dec << std::endl;
+}
 
-    // MAC único para RSU (VM0-VM3)
-    Ethernet::Address rsu_mac;
-    rsu_mac.bytes = {0x52, 0x54, 0x00, 0x12, 0x34, static_cast<uint8_t>(0x10 + vm_id)};
+Ethernet::Address make_mac(int vm_id) {
+    Ethernet::Address mac;
+    mac.bytes = {0x52, 0x54, 0x00, 0x12, 0x34, static_cast<uint8_t>(0x10 + vm_id)};
+    return mac;
+}
 
-    std::cout << "NIC MAC: " << std::hex;
+void print_mac(const Ethernet::Address& mac) {
+    std::cout << "MAC: " << std::hex;
     for (int i = 0; i < 6; i++) {
         std::cout << (i > 0 ? ":" : "") << std::setw(2) << std::setfill('0')
-                  << (int)rsu_mac.bytes[i];
+                  << static_cast<int>(mac.bytes[i]);
     }
     std::cout << std::dec << std::endl;
+}
 
-    // Criar engines e NIC
-    RawSocketEngine raw_engine(rsu_mac);
-    SharedMemoryEngine shared_engine(rsu_mac);
-    InterVMNIC nic(raw_engine, shared_engine, true, quadrant);  // is_rsu=true
+// =============================================================================
+// RSU FUNCTION (VM0-VM3)
+// =============================================================================
 
-    if (!nic.open_impl()) {
-        std::cerr << "❌ ERROR: Failed to open NIC" << std::endl;
+void run_rsu(int vm_id) {
+    Quadrant my_quadrant = static_cast<Quadrant>(vm_id + 1);
+
+    print_header(vm_id, "RSU", my_quadrant);
+
+    Ethernet::Address mac = make_mac(vm_id);
+    print_mac(mac);
+
+    // Create engines and NIC (QUADRANT_NONE during sync phase)
+    RawSocketEngine raw_engine(mac);
+    SharedMemoryEngine shared_engine(mac);
+    MyNIC nic(raw_engine, shared_engine, true, QUADRANT_NONE);
+
+    if (!nic.open()) {
+        std::cerr << "ERROR: Failed to open NIC" << std::endl;
         return;
     }
+    std::cout << "NIC opened" << std::endl;
 
-    // Criar Protocol com GroupManager
-    uint32_t origin = vm_id;  // origin = VM ID para RSUs
-    InterVMProtocol protocol(&nic, origin, true, quadrant);  // is_rsu=true
-    InterVMProtocol::Address rsu_addr(rsu_mac, 1);
-    InterVMCommunicator comm(&protocol, rsu_addr);
-    InterVMComponent rsu(&comm, rsu_addr, origin);
+    // Create RSU object
+    RSU rsu(vm_id, my_quadrant);
+    std::cout << "RSU created with session_key=0x" << std::hex
+              << rsu.get_session_key() << std::dec << std::endl;
 
-    std::cout << "✅ RSU Component ready (origin: " << origin << ")" << std::endl;
+    // Create Protocol (RSU mode)
+    MyProtocol protocol(&nic, &rsu, PTP_INTERVAL_MS);
+    std::cout << "Protocol created (RSU mode)" << std::endl;
 
-    // Definir session key no GroupManager
-    protocol.get_group_manager().set_session_key(session_key);
-    std::cout << "✅ Session key set: 0x" << std::hex << session_key << std::dec << std::endl;
+    // Start communication threads
+    protocol.init_comm_threads();
+    std::cout << "Communication threads started" << std::endl;
 
-    // Inicializar como PTP Master (apenas VM0) ou Slave (VM1-3)
+    // ===========================================
+    // PHASE 1: RSU Synchronization
+    // ===========================================
+    std::cout << "\n--- PHASE 1: RSU Synchronization (" << RSU_SYNC_PHASE_S << "s) ---" << std::endl;
+
     if (vm_id == 0) {
-        std::cout << "🕐 Initializing as PTP Master (absolute time reference)..." << std::endl;
-        protocol.init_ptp_master(1000000, false);  // Sync every 1s, no kernel adjust
+        std::cout << "I am PTP MASTER (origin=0)" << std::endl;
     } else {
-        std::cout << "🕐 Initializing as PTP Slave (sync with VM0)..." << std::endl;
-        protocol.init_ptp_slave(100000, false);  // Max drift 100ms, no kernel adjust
+        std::cout << "I am PTP SLAVE (waiting for sync from RSU0)" << std::endl;
     }
 
-    // Inicializar thread de timeout de membros
-    protocol.init_member_timeout_thread();
-
-    sync_barrier(8);  // Wait for 4 RSUs + 5 vehicles
-
-    std::cout << "✅ RSU running - ready to accept JOIN messages" << std::endl;
-    std::cout << "🔄 RSU will run for 15 seconds..." << std::endl;
-
-    // Keep RSU active for 15 seconds
-    for (int i = 1; i <= 15; i++) {
+    for (int i = 0; i < RSU_SYNC_PHASE_S; i++) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
 
-        int member_count = protocol.get_group_manager().member_count();
+        if (vm_id == 0) {
+            std::cout << "[" << (i+1) << "s] MASTER sending PTP..." << std::endl;
+        } else {
+            if (protocol.is_synchronized()) {
+                std::cout << "[" << (i+1) << "s] SYNCHRONIZED! offset="
+                          << protocol.get_clock_offset() << "us" << std::endl;
+            } else {
+                std::cout << "[" << (i+1) << "s] Waiting for PTP..." << std::endl;
+            }
+        }
+    }
 
-        std::cout << "⏰ [" << i << "s] RSU " << quadrant_names[quadrant]
-                  << ": members=" << member_count
-                  << " offset=" << protocol.get_clock_offset() << "us";
+    // ===========================================
+    // PHASE 2: Move to assigned quadrant
+    // ===========================================
+    std::cout << "\n--- PHASE 2: Moving to quadrant " << quadrant_name(my_quadrant) << " ---" << std::endl;
+    nic.set_quadrant(my_quadrant);
+    rsu.set_quadrant(my_quadrant);
+    std::cout << "Quadrant set. Ready to accept vehicles." << std::endl;
 
-        if (protocol.is_synchronized()) {
-            std::cout << " (SYNCED)";
+    // ===========================================
+    // PHASE 3: Run test
+    // ===========================================
+    std::cout << "\n--- PHASE 3: Test running (" << TEST_DURATION_S << "s) ---" << std::endl;
+
+    for (int i = 0; i < TEST_DURATION_S; i++) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+
+        size_t members = rsu.member_count();
+        std::cout << "[" << (i+1) << "s] RSU " << quadrant_name(my_quadrant)
+                  << " | members=" << members;
+
+        if (vm_id != 0 && protocol.is_synchronized()) {
+            std::cout << " | offset=" << protocol.get_clock_offset() << "us";
         }
         std::cout << std::endl;
     }
 
-    std::cout << "\n========================================" << std::endl;
-    std::cout << "   VM" << vm_id << " RSU STOPPING" << std::endl;
-    std::cout << "========================================" << std::endl;
-
-    // Cleanup - let destructors handle shutdown
-    protocol.stop_member_timeout_thread();
-    protocol.stop_ptp();
-    nic.close_impl();
-
-    std::cout << "✅ VM" << vm_id << " RSU shutdown complete" << std::endl;
-    
-    // Return to allow destructors to run cleanly
-    return;
+    // ===========================================
+    // Shutdown
+    // ===========================================
+    std::cout << "\n--- SHUTDOWN ---" << std::endl;
+    protocol.stop_comm_threads();
+    nic.close();
+    std::cout << "RSU VM" << vm_id << " stopped." << std::endl;
 }
 
 // =============================================================================
-// VEHICLE FUNCTIONS (VM4-VM8)
+// COMPONENT PROCESS (forked from vehicle)
 // =============================================================================
 
-void vehicle_vm(int vm_id, Quadrant initial_quadrant)
-{
-    const char* quadrant_names[] = {"NONE", "NORTH", "SOUTH", "EAST", "WEST"};
+void run_component(int vm_id, int component_id) {
+    std::cout << "[Component " << component_id << "] Started (PID: " << getpid() << ")" << std::endl;
 
-    std::cout << "========================================" << std::endl;
-    std::cout << "   VM" << vm_id << ": VEHICLE " << (vm_id - 3)
-              << " (Initial: " << quadrant_names[initial_quadrant] << ")" << std::endl;
-    std::cout << "========================================" << std::endl;
-    std::cout << "PID: " << getpid() << std::endl;
+    // Determine data types based on component ID
+    uint8_t my_data_type = (component_id % 4) + 1;  // 1-4
+    uint8_t interest_type = ((component_id + 1) % 4) + 1;  // Different type
 
-    // MAC único para veículo (VM4-VM8)
-    Ethernet::Address vehicle_mac;
-    vehicle_mac.bytes = {0x52, 0x54, 0x00, 0x12, 0x34, static_cast<uint8_t>(0x10 + vm_id)};
+    std::cout << "[Component " << component_id << "] Produces type " << static_cast<int>(my_data_type)
+              << ", interested in type " << static_cast<int>(interest_type) << std::endl;
 
-    std::cout << "NIC MAC: " << std::hex;
-    for (int i = 0; i < 6; i++) {
-        std::cout << (i > 0 ? ":" : "") << std::setw(2) << std::setfill('0')
-                  << (int)vehicle_mac.bytes[i];
-    }
-    std::cout << std::dec << std::endl;
+    // Attach to IPC (shared memory already created by Gateway/Protocol)
+    IPC ipc;
+    uint16_t my_port = static_cast<uint16_t>(100 + component_id);
 
-    // Criar engines e NIC
-    RawSocketEngine raw_engine(vehicle_mac);
-    SharedMemoryEngine shared_engine(vehicle_mac);
-    InterVMNIC nic(raw_engine, shared_engine, false, initial_quadrant);  // is_rsu=false
-
-    if (!nic.open_impl()) {
-        std::cerr << "❌ ERROR: Failed to open NIC" << std::endl;
+    if (ipc.attach(my_port) < 0) {
+        std::cerr << "[Component " << component_id << "] Failed to attach to IPC" << std::endl;
         return;
     }
+    std::cout << "[Component " << component_id << "] Attached to IPC on port " << my_port << std::endl;
 
-    // Criar Protocol
-    uint32_t origin = 1000 + vm_id;  // origin = 1004-1008 para veículos
-    InterVMProtocol protocol(&nic, origin, false, initial_quadrant);  // is_rsu=false
-    InterVMProtocol::Address vehicle_addr(vehicle_mac, 1);
-    InterVMCommunicator comm(&protocol, vehicle_addr);
-    InterVMComponent vehicle(&comm, vehicle_addr, origin);
+    int messages_sent = 0;
 
-    std::cout << "✅ Vehicle Component ready (origin: " << origin << ")" << std::endl;
+    // Create addresses
+    IPC::Address my_addr(nullptr, my_port);
+    IPC::Address broadcast_addr(nullptr, 0xFFFF);
 
-    // Inicializar como PTP Slave
-    std::cout << "🕐 Initializing as PTP Slave..." << std::endl;
-    protocol.init_ptp_slave(100000, false);  // Max drift 100ms
+    // Main loop - just send INTEREST periodically
+    for (int i = 0; i < TEST_DURATION_S; i++) {
+        // Send INTEREST every 2 seconds
+        if (i % 2 == 0) {
+            uint8_t interest_msg[8];
+            interest_msg[0] = interest_type;
+            std::memcpy(&interest_msg[1], &component_id, sizeof(int));
 
-    sync_barrier(8);  // Wait for all VMs
-
-    // Wait for PTP synchronization
-    std::cout << "🔄 Waiting for PTP synchronization..." << std::endl;
-    for (int i = 0; i < 5 && !protocol.is_synchronized(); i++) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    }
-
-    if (!protocol.is_synchronized()) {
-        std::cerr << "⚠️  Warning: PTP not synchronized yet" << std::endl;
-    } else {
-        std::cout << "✅ PTP synchronized (offset=" << protocol.get_clock_offset() << "us)" << std::endl;
-    }
-
-    // Send JOIN to current quadrant
-    std::cout << "📡 Sending JOIN to quadrant " << quadrant_names[initial_quadrant] << "..." << std::endl;
-    protocol.send_join(initial_quadrant);
-
-    // Wait for KEY_DISTRIBUTION
-    std::cout << "🔄 Waiting for KEY_DISTRIBUTION..." << std::endl;
-    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-
-    uint32_t session_key = protocol.get_group_manager().get_session_key();
-    if (session_key != 0) {
-        std::cout << "✅ Received session key: 0x" << std::hex << session_key << std::dec << std::endl;
-    } else {
-        std::cout << "⚠️  No session key received yet" << std::endl;
-    }
-
-    // Register producer (TEMPERATURE or SPEED based on VM ID)
-    if ((vm_id % 2) == 0) {
-        // Even VMs: Temperature producers
-        vehicle.can_produce(DataType::TEMPERATURE, [vm_id](uint8_t* value_out, uint16_t& size_out) {
-            float temp = 20.0f + (vm_id % 10) + (rand() % 50) / 10.0f;
-            std::memcpy(value_out, &temp, sizeof(float));
-            size_out = sizeof(float);
-            std::cout << "🌡️  VM" << vm_id << " producing TEMP: " << temp << "°C" << std::endl;
-        });
-        std::cout << "✅ Registered TEMPERATURE producer" << std::endl;
-    } else {
-        // Odd VMs: Speed producers
-        vehicle.can_produce(DataType::SPEED, [vm_id](uint8_t* value_out, uint16_t& size_out) {
-            uint32_t speed = 50 + (vm_id % 5) * 10 + (rand() % 20);
-            std::memcpy(value_out, &speed, sizeof(uint32_t));
-            size_out = sizeof(uint32_t);
-            std::cout << "🚗 VM" << vm_id << " producing SPEED: " << speed << " km/h" << std::endl;
-        });
-        std::cout << "✅ Registered SPEED producer" << std::endl;
-    }
-
-    // Declare interest in other data type
-    if ((vm_id % 2) == 0) {
-        // Even VMs interested in SPEED
-        vehicle.declare_interest(DataType::SPEED, Period::INTER_VM_100MS, 0, UINT64_MAX);
-        std::cout << "✅ Declared interest in SPEED" << std::endl;
-    } else {
-        // Odd VMs interested in TEMPERATURE
-        vehicle.declare_interest(DataType::TEMPERATURE, Period::INTER_VM_100MS, 0, UINT64_MAX);
-        std::cout << "✅ Declared interest in TEMPERATURE" << std::endl;
-    }
-
-    // Run for 12 seconds, then simulate migration at 6s
-    for (int i = 1; i <= 12; i++) {
-        std::this_thread::sleep_for(std::chrono::seconds(1));
-
-        // Simulate quadrant migration at 6 seconds
-        if (i == 6) {
-            Quadrant new_quadrant = static_cast<Quadrant>(((initial_quadrant - 1 + 1) % 4) + 1);  // Next quadrant
-            std::cout << "\n🔄 [MIGRATION] Changing quadrant: " << quadrant_names[initial_quadrant]
-                      << " → " << quadrant_names[new_quadrant] << std::endl;
-
-            nic.set_quadrant(new_quadrant);
-            protocol.get_group_manager().set_session_key(0);  // Clear old key
-
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
-
-            protocol.send_join(new_quadrant);
-            std::cout << "📡 Sent JOIN to new quadrant" << std::endl;
-
-            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-
-            session_key = protocol.get_group_manager().get_session_key();
-            if (session_key != 0) {
-                std::cout << "✅ Received new session key: 0x" << std::hex << session_key << std::dec << std::endl;
+            int sent = ipc.send_impl(my_addr, broadcast_addr, interest_msg, sizeof(interest_msg));
+            if (sent > 0) {
+                messages_sent++;
+                std::cout << "[Component " << component_id << "] Sent INTEREST for type "
+                          << static_cast<int>(interest_type) << std::endl;
             }
         }
 
-        std::cout << "⏰ [" << i << "s] VM" << vm_id << " in quadrant "
-                  << quadrant_names[nic.get_quadrant()]
-                  << " (session_key=0x" << std::hex << protocol.get_group_manager().get_session_key()
-                  << std::dec << ")" << std::endl;
+        std::this_thread::sleep_for(std::chrono::seconds(1));
     }
 
-    std::cout << "\n========================================" << std::endl;
-    std::cout << "   VM" << vm_id << " VEHICLE STOPPING" << std::endl;
-    std::cout << "========================================" << std::endl;
+    std::cout << "[Component " << component_id << "] Finished. TX=" << messages_sent << std::endl;
 
-    // Cleanup
-    protocol.stop_ptp();
-    nic.close_impl();
+    ipc.detach();
+}
 
-    std::cout << "✅ VM" << vm_id << " VEHICLE shutdown complete" << std::endl;
-    
-    // Return to allow destructors to run cleanly
-    return;
+// =============================================================================
+// VEHICLE FUNCTION (VM4+)
+// =============================================================================
+
+void run_vehicle(int vm_id) {
+    // Initial quadrant based on VM ID
+    int vehicle_index = vm_id - NUM_RSUS;
+    Quadrant my_quadrant = static_cast<Quadrant>((vehicle_index % 4) + 1);
+
+    print_header(vm_id, "VEHICLE", my_quadrant);
+
+    Ethernet::Address mac = make_mac(vm_id);
+    print_mac(mac);
+
+    // Create engines and NIC
+    RawSocketEngine raw_engine(mac);
+    SharedMemoryEngine shared_engine(mac);
+    MyNIC nic(raw_engine, shared_engine, false, my_quadrant);
+
+    if (!nic.open()) {
+        std::cerr << "ERROR: Failed to open NIC" << std::endl;
+        return;
+    }
+    std::cout << "NIC opened" << std::endl;
+
+    // Create Protocol (Vehicle/Gateway mode)
+    uint32_t origin = 1000 + vm_id;
+    MyProtocol protocol(&nic, origin);
+    std::cout << "Protocol created (Vehicle mode, origin=" << origin << ")" << std::endl;
+
+    // Wait for RSUs to synchronize first
+    std::cout << "\n--- Waiting for RSUs to sync (" << RSU_SYNC_PHASE_S << "s) ---" << std::endl;
+    std::this_thread::sleep_for(std::chrono::seconds(RSU_SYNC_PHASE_S));
+
+    // Start communication threads (Gateway: Protocol + IPC)
+    protocol.init_comm_threads();
+    std::cout << "Gateway threads started" << std::endl;
+
+    // ===========================================
+    // Fork Component process
+    // ===========================================
+    std::cout << "\n--- Forking Component process ---" << std::endl;
+
+    pid_t component_pid = fork();
+
+    if (component_pid == 0) {
+        // Child process: Component
+        run_component(vm_id, vehicle_index);
+        exit(0);
+    } else if (component_pid < 0) {
+        std::cerr << "ERROR: Failed to fork Component process" << std::endl;
+        protocol.stop_comm_threads();
+        nic.close();
+        return;
+    }
+
+    std::cout << "Component forked (PID: " << component_pid << ")" << std::endl;
+
+    // Enable quadrant rotation
+    nic.start_quadrant_rotation();
+    std::cout << "Quadrant rotation enabled" << std::endl;
+
+    // ===========================================
+    // Gateway main loop
+    // ===========================================
+    std::cout << "\n--- GATEWAY RUNNING (" << TEST_DURATION_S << "s) ---" << std::endl;
+
+    Quadrant last_quadrant = my_quadrant;
+
+    for (int i = 0; i < TEST_DURATION_S; i++) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+
+        Quadrant current_quadrant = nic.get_quadrant();
+
+        // Detect quadrant change
+        if (current_quadrant != last_quadrant) {
+            std::cout << "\n*** QUADRANT CHANGED: " << quadrant_name(last_quadrant)
+                      << " -> " << quadrant_name(current_quadrant) << " ***\n" << std::endl;
+            last_quadrant = current_quadrant;
+        }
+
+        // Print status
+        std::cout << "[" << (i+1) << "s] Gateway VM" << vm_id
+                  << " | Q=" << quadrant_name(current_quadrant)
+                  << " | sync=" << (protocol.is_synchronized() ? "Y" : "N")
+                  << " | key=0x" << std::hex << protocol.get_session_key() << std::dec;
+
+        if (protocol.is_synchronized()) {
+            std::cout << " | off=" << protocol.get_clock_offset() << "us";
+        }
+        std::cout << std::endl;
+    }
+
+    // ===========================================
+    // Shutdown
+    // ===========================================
+    std::cout << "\n--- SHUTDOWN ---" << std::endl;
+
+    // Stop quadrant rotation
+    nic.stop_quadrant_rotation();
+
+    // Wait for Component process to finish
+    std::cout << "Waiting for Component process..." << std::endl;
+    int status;
+    waitpid(component_pid, &status, 0);
+    std::cout << "Component process finished" << std::endl;
+
+    // Stop Gateway
+    protocol.stop_comm_threads();
+    nic.close();
+
+    std::cout << "Vehicle VM" << vm_id << " stopped." << std::endl;
 }
 
 // =============================================================================
 // MAIN
 // =============================================================================
 
-int main(int argc, char* argv[])
-{
-    // Get VM_ID from environment variable (set by init script)
+int main(int argc, char* argv[]) {
     const char* vm_id_env = std::getenv("VM_ID");
     if (!vm_id_env) {
         std::cerr << "ERROR: VM_ID environment variable not set" << std::endl;
+        std::cerr << "Usage: VM_ID=<0-" << (TOTAL_VMS - 1) << "> " << argv[0] << std::endl;
         return 1;
     }
 
@@ -322,33 +374,21 @@ int main(int argc, char* argv[])
     std::cout << "   P6: SECURITY AND SPATIAL GROUPS" << std::endl;
     std::cout << "========================================" << std::endl;
     std::cout << "VM ID: " << vm_id << std::endl;
-    std::cout << "Interface: eth0 (inter-VM)" << std::endl;
-    std::cout << "Protocol: PTP + JOIN + KEY_DIST + MAC" << std::endl;
+    std::cout << "Config: " << NUM_RSUS << " RSUs, " << NUM_VEHICLES << " Vehicles" << std::endl;
+    std::cout << "Test duration: " << TEST_DURATION_S << "s" << std::endl;
     std::cout << std::endl;
 
-    // Seed random
     srand(time(nullptr) + vm_id);
 
-    // Determine role based on VM ID
-    if (vm_id >= 0 && vm_id <= 3) {
-        // RSUs: VM0-VM3 (one per quadrant)
-        Quadrant quadrant = static_cast<Quadrant>(vm_id + 1);  // 1=NORTH, 2=SOUTH, 3=EAST, 4=WEST
-
-        // Different session keys per quadrant (hardcoded for demo)
-        uint32_t session_keys[] = {0xAAAA1111, 0xBBBB2222, 0xCCCC3333, 0xDDDD4444};
-        uint32_t session_key = session_keys[vm_id];
-
-        rsu_vm(vm_id, quadrant, session_key);
-    } else if (vm_id >= 4 && vm_id <= 8) {
-        // Vehicles: VM4-VM8
-        // Start in different quadrants
-        Quadrant initial_quadrants[] = {QUADRANT_NORTH, QUADRANT_SOUTH, QUADRANT_EAST, QUADRANT_WEST, QUADRANT_NORTH};
-        Quadrant initial_quadrant = initial_quadrants[vm_id - 4];
-
-        vehicle_vm(vm_id, initial_quadrant);
+    if (vm_id >= 0 && vm_id < NUM_RSUS) {
+        run_rsu(vm_id);
+    } else if (vm_id >= NUM_RSUS && vm_id < TOTAL_VMS) {
+        run_vehicle(vm_id);
     } else {
         std::cerr << "ERROR: Invalid VM_ID: " << vm_id << std::endl;
-        std::cerr << "Valid range: 0-8 (0-3=RSUs, 4-8=Vehicles)" << std::endl;
+        std::cerr << "Valid range: 0-" << (TOTAL_VMS - 1) << std::endl;
+        std::cerr << "  0-" << (NUM_RSUS - 1) << ": RSUs" << std::endl;
+        std::cerr << "  " << NUM_RSUS << "-" << (TOTAL_VMS - 1) << ": Vehicles" << std::endl;
         return 1;
     }
 

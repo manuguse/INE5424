@@ -100,6 +100,8 @@ public:
         uint16_t src_port;               // Porta de origem
         uint16_t dst_port;               // Porta destino (0xFFFF = broadcast)
         uint16_t size;                   // Tamanho do payload
+        uint8_t msg_type;                // Tipo de mensagem (MsgType do Protocol)
+        uint8_t _pad;                    // Padding para alinhamento
         uint8_t data[MTU];               // Payload
     };
 
@@ -405,7 +407,7 @@ public:
      * gateway_send() - Envia mensagem do Gateway para Components (broadcast)
      */
     static int gateway_send(uint16_t src_port, uint16_t dst_port,
-                            const void* data, unsigned int size) {
+                            const void* data, unsigned int size, uint8_t msg_type = 0) {
         if (_region == nullptr || size > MTU) {
             return -1;
         }
@@ -424,6 +426,7 @@ public:
         slot.src_port = src_port;
         slot.dst_port = dst_port;
         slot.size = static_cast<uint16_t>(size);
+        slot.msg_type = msg_type;
         std::memcpy(slot.data, data, size);
 
         // 3. Publicar
@@ -433,7 +436,7 @@ public:
         // 4. Sinalizar todos os Components
         signal_event(_eventfd_to_components);
 
-        Debug::log("[IPC] Gateway sent ", size, " bytes to Components");
+        Debug::log("[IPC] Gateway sent ", size, " bytes to Components, msg_type=", static_cast<int>(msg_type));
         return static_cast<int>(size);
     }
 
