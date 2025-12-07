@@ -1,7 +1,5 @@
 #pragma once
 
-#include <iostream>
-#include "debug.h"
 #include <cstdint>
 #include <cstring>
 #include <atomic>
@@ -10,16 +8,13 @@
 #include <chrono>
 #include <vector>
 #include <cmath>
-#include <sys/time.h>  // For adjtime(), settimeofday()
+#include <sys/time.h>
 #include <iomanip>
+#include "debug.h"
 #include "observer.h"
-#include "ptp_message.h"
 #include "ipc.h"
-#include "sniffer.h"
-#include "group_manager.h"           // P6: Group management
-#include "join_message.h"            // P6: JOIN message
-#include "key_distribution_message.h" // P6: KEY_DISTRIBUTION message
-#include "mac_generator.h"           // P6: MAC generation/verification
+#include "group_manager.h"
+#include "mac_generator.h"
 
 template <typename NIC>
 class Protocol : private NIC::Observer
@@ -31,9 +26,18 @@ public:
     using ObserverBase = typename NIC::Observer;
 
     // ===================================================
+    // MESSAGE TYPES
+    // ===================================================
+    enum MessageType : uint8_t {
+        MSG_DATA             = 0x00,  // Application data
+        MSG_INTEREST         = 0x01,  // Interest declaration
+        MSG_PTP              = 0x02,  // PTP synchronization
+        MSG_JOIN             = 0x03,  // Group join request
+        MSG_KEY_DISTRIBUTION = 0x04   // Session key distribution
+    };
+
+    // ===================================================
     // ADDRESS SYSTEM: Physical Address + Virtual Port
-    // MAC: 5 bytes VM ID + 1 byte especialização do processo
-    // Port: porta virtual dentro do processo (gerenciada pelo Protocol)
     // ===================================================
     struct Address {
         NIC_Address paddr;      // Physical address (MAC): 5 bytes VM + 1 byte especialização
@@ -62,20 +66,20 @@ public:
     };
 
     // ===================================================
-    // PROTOCOL HEADER (portas virtuais + dados)
+    // PROTOCOL HEADER
     // ===================================================
     struct Header {
         std::uint16_t src_port;     // Source virtual port
         std::uint16_t dst_port;     // Destination virtual port
         std::uint16_t size;         // Payload size
-        std::uint16_t checksum;     // Simple checksum (optional)
-        std::uint8_t  quadrant;     // P6: Sender's quadrant (1-4, or 0=NONE)
-        std::uint8_t  reserved;     // Padding for alignment
+        std::uint16_t checksum;     // Simple checksum
+        std::uint8_t  quadrant;     // Sender's quadrant (1-4, or 0=NONE)
+        std::uint8_t  msg_type;     // Message type (MessageType enum)
 
-        Header() : src_port(0), dst_port(0), size(0), checksum(0), quadrant(0), reserved(0) {}
+        Header() : src_port(0), dst_port(0), size(0), checksum(0), quadrant(0), msg_type(MSG_DATA) {}
 
-        Header(std::uint16_t sp, std::uint16_t dp, std::uint16_t sz, std::uint8_t quad = 0)
-            : src_port(sp), dst_port(dp), size(sz), checksum(0), quadrant(quad), reserved(0) {}
+        Header(std::uint16_t sp, std::uint16_t dp, std::uint16_t sz, std::uint8_t quad = 0, MessageType type = MSG_DATA)
+            : src_port(sp), dst_port(dp), size(sz), checksum(0), quadrant(quad), msg_type(type) {}
     } __attribute__((packed));
 
     // ===================================================
@@ -83,52 +87,10 @@ public:
     // ===================================================
     static constexpr unsigned int MTU = NIC::MTU - sizeof(Header);
     static constexpr Protocol_Number PROTOCOL_NUMBER = 0x88B5; // Test protocol
-    static constexpr unsigned int PTP_PORT = 0xFE;  // Special port for PTP messages
 
     // ===================================================
-    // SINGLETON API
+    // CONSTRUCTOR / DESTRUCTOR
     // ===================================================
-    static Protocol& instance()
-    {
-        static Protocol _instance;
-        static bool attached = false;
-        if (!attached) {
-            _instance.attach_impl();
-            attached = true;
-        }
-        return _instance;
-    }
-
-    static int send(const Address& from, const Address& to, const void* data, unsigned int size)
-    {
-        return instance().send_impl(from, to, data, size);
-    }
-
-    // Overload para manter compatibilidade (usa porta do MAC)
-    // Requires NIC singleton
-    static int send(const Address& to, const void* data, unsigned int size)
-    {
-        Address from(NIC::address());  // Porta = último byte do MAC
-        return instance().send_impl(from, to, data, size);
-    }
-
-    static int receive(Address* from, void* data, unsigned int size, unsigned int local_port)
-    {
-        return instance().receive_impl(from, data, size, local_port);
-    }
-
-    static void attach()
-    {
-        instance().attach_impl();
-    }
-
-    static void detach()
-    {
-        instance().detach_impl();
-    }
-
-    // Constructor for process-specific instances (non-singleton)
-    // P6: Adicionado is_rsu e quadrant para GroupManager
     Protocol(NIC* nic, uint32_t origin = 0, bool is_rsu = false, Quadrant quadrant = QUADRANT_NONE)
         : _nic(nic)
         , _local_port(1)
@@ -147,9 +109,9 @@ public:
     }
 
     // ===================================================
-    // IMPLEMENTATION METHODS - Defined in .cpp (public for Communicator)
+    // COMMUNICATION METHODS
     // ===================================================
-    int send_impl(const Address& from, const Address& to, const void* data, unsigned int size);
+    int send_impl(const Address& from, const Address& to, const void* data, unsigned int size, MessageType msg_type = MSG_DATA);
 
     int receive_impl(Address* from, void* data, unsigned int size, unsigned int local_port);
 
@@ -271,30 +233,23 @@ public:
     /**
      * Handle JOIN message received from a vehicle
      * RSU only: adds vehicle to group and sends KEY_DISTRIBUTION
-     * @param join_msg JOIN message
+     * @param header Protocol header with quadrant
      * @param sender Address of sender
      */
-    void handle_join(const JoinMessage& join_msg, const Address& sender);
+    void handle_join(const Header& header, const Address& sender);
 
     /**
      * Handle KEY_DISTRIBUTION message received from RSU
      * Vehicle only: stores session_key from RSU
-     * @param key_msg KEY_DISTRIBUTION message
+     * @param header Protocol header with quadrant
+     * @param payload Payload containing session_key
+     * @param payload_size Size of payload
      */
-    void handle_key_distribution(const KeyDistributionMessage& key_msg);
+    void handle_key_distribution(const Header& header, const void* payload, unsigned int payload_size);
 
 private:
-    Protocol()
-        : _nic(nullptr)
-        , _local_port(1)
-        , _origin(0)
-        , _ptp_running(false)
-        , _ipc_running(false)
-        , _timeout_running(false)
-        , _group_manager(0, false, QUADRANT_NONE) {}
-
     // ===================================================
-    // HELPER METHODS - Defined in .cpp
+    // HELPER METHODS
     // ===================================================
     std::uint16_t calculate_checksum(const Header* header, const void* data, unsigned int size);
 
@@ -444,13 +399,8 @@ void Protocol<NIC>::stop_ipc()
 
     _ipc_running = false;
 
-    // Acorda quem estiver bloqueado em ObserverBase::updated() (NIC queue)
-    // para permitir término imediato do thread Network→IPC
-    if (_nic) {
-        _nic->interrupt_observers(PROTOCOL_NUMBER);
-    } else {
-        NIC::interrupt(PROTOCOL_NUMBER);
-    }
+    // Acorda quem estiver bloqueado em ObserverBase::updated()
+    _nic->interrupt_observers(PROTOCOL_NUMBER);
 
     if (_ipc_receiver_thread.joinable()) {
         _ipc_receiver_thread.join();
@@ -479,9 +429,8 @@ void Protocol<NIC>::ipc_receiver_thread_func()
         if (bytes > 0 && _ipc_running) {
             Debug::log("[Protocol::ipc_receiver_thread_func] Received ", bytes, " bytes from port ", src_port, " to port ", dst_port);
 
-            // Encaminhar para a rede via Protocol::send_impl
-            // from: MAC local da NIC + src_port
-            NIC_Address self_mac = _nic ? _nic->address_impl() : NIC::address();
+            // Encaminhar para a rede
+            NIC_Address self_mac = _nic->address();
             Address from(self_mac, static_cast<unsigned int>(src_port));
 
             // to: Broadcast (FF:FF:FF:FF:FF:FF, porta=0xFF) ou unicast intra-VM (MAC local, porta específica)
@@ -518,32 +467,26 @@ void Protocol<NIC>::network_to_ipc_thread_func()
         NIC_Address src_mac, dst_mac;
         std::uint8_t frame_payload[1500];
 
-        int frame_size = _nic ? _nic->receive_impl(buf, &src_mac, &dst_mac,
-                                                   frame_payload, sizeof(frame_payload))
-                              : NIC::receive(buf, &src_mac, &dst_mac,
-                                             frame_payload, sizeof(frame_payload));
-
-        if (_nic) _nic->free_impl(buf); else NIC::free(buf);
+        int frame_size = _nic->receive(buf, &src_mac, &dst_mac, frame_payload, sizeof(frame_payload));
+        _nic->free(buf);
 
         if (frame_size < static_cast<int>(sizeof(Header))) {
             Debug::log("[Protocol::network_to_ipc_thread_func] Frame too small, ignoring");
             continue;
         }
 
-        // Extrai header do protocolo e payload
         Header header;
         std::memcpy(&header, frame_payload, sizeof(Header));
 
         unsigned int payload_size = header.size;
         unsigned int available = static_cast<unsigned int>(frame_size - sizeof(Header));
         if (payload_size > available) {
-            payload_size = available; // Trunca se header inconsistente
+            payload_size = available;
         }
         if (payload_size > IPC::MTU) {
-            payload_size = IPC::MTU; // Garante MTU do IPC
+            payload_size = IPC::MTU;
         }
 
-        // Encaminha para o ring IPC Gateway→Components (dst_port 0xFFFF = broadcast)
         int written = IPC::gateway_send(
             header.src_port,
             header.dst_port,
@@ -552,11 +495,7 @@ void Protocol<NIC>::network_to_ipc_thread_func()
         );
 
         Debug::log("[Protocol::network_to_ipc_thread_func] Delivered to IPC dst_port=",
-                   static_cast<unsigned int>(header.dst_port),
-                   " bytes=", written);
-        if (payload_size > 0) {
-            Sniffer::log_message("Protocol RX→IPC", frame_payload + sizeof(Header), static_cast<uint16_t>(payload_size));
-        }
+                   header.dst_port, " bytes=", written);
     }
 
     Debug::log("[Protocol::network_to_ipc_thread_func] Network→IPC thread stopped");
@@ -567,7 +506,7 @@ void Protocol<NIC>::network_to_ipc_thread_func()
 // ===================================================
 
 template <typename NIC>
-int Protocol<NIC>::send_impl(const Address& from, const Address& to, const void* data, unsigned int size)
+int Protocol<NIC>::send_impl(const Address& from, const Address& to, const void* data, unsigned int size, MessageType msg_type)
 {
     // Validate payload size against protocol MTU
     if (size > MTU) {
@@ -575,15 +514,14 @@ int Protocol<NIC>::send_impl(const Address& from, const Address& to, const void*
         return -1;
     }
 
-    // Monta header do protocolo com portas virtuais - usa porta do from
-    // P6: Obtém quadrante da NIC
-    std::uint8_t my_quadrant = _nic ? _nic->get_quadrant() : NIC::instance().get_quadrant();
+    // Monta header do protocolo com portas virtuais
+    std::uint8_t my_quadrant = _nic->get_quadrant();
     Header header(static_cast<std::uint16_t>(from.port),
                  static_cast<std::uint16_t>(to.port),
                  static_cast<std::uint16_t>(size),
-                 my_quadrant);
+                 my_quadrant,
+                 msg_type);
 
-    // Calcula checksum simples (soma dos bytes)
     header.checksum = calculate_checksum(&header, data, size);
 
     // Monta payload: Header + Data
@@ -595,23 +533,10 @@ int Protocol<NIC>::send_impl(const Address& from, const Address& to, const void*
         std::memcpy(payload + sizeof(Header), data, size);
     }
 
-    // Prefer instance NIC when available; fallback to singleton NIC
-    {
-        // Cópias locais para evitar binding de campos packed
-        std::uint16_t src_p = header.src_port;
-        std::uint16_t dst_p = header.dst_port;
-        Debug::log("[Protocol] SEND src_port=", src_p,
-                  " dst_port=", dst_p,
-                  " size=", size);
-        // Sniff do conteúdo da mensagem (sem header do protocolo)
-        Sniffer::log_message("Protocol TX", static_cast<const uint8_t*>(data), static_cast<uint16_t>(size));
-    }
-    int sent = 0;
-    if (_nic) {
-        sent = _nic->send_impl(from.paddr, to.paddr, PROTOCOL_NUMBER, payload, total_size);
-    } else {
-        sent = NIC::send(from.paddr, to.paddr, PROTOCOL_NUMBER, payload, total_size);
-    }
+    Debug::log("[Protocol] SEND src_port=", header.src_port,
+               " dst_port=", header.dst_port, " size=", size);
+
+    int sent = _nic->send(from.paddr, to.paddr, PROTOCOL_NUMBER, payload, total_size);
     Debug::log("[Protocol] SEND result bytes=", sent);
     return sent;
 }
@@ -619,88 +544,58 @@ int Protocol<NIC>::send_impl(const Address& from, const Address& to, const void*
 template <typename NIC>
 int Protocol<NIC>::receive_impl(Address* from, void* data, unsigned int size, unsigned int local_port)
 {
-    // Usa Observer pattern - bloqueia até ter dados; interrupção via NIC::interrupt()
     BufferType* buf = ObserverBase::updated();
     if (!buf) {
-        return -1; // interrupção explícita: evento nulo acorda e sai
-    }
-
-    // Extrai frame da NIC (prefer instância; fallback singleton)
-    NIC_Address src_mac, dst_mac;
-    std::uint8_t frame_payload[1500];  // Ethernet MTU
-
-    int frame_size = _nic ? _nic->receive_impl(buf, &src_mac, &dst_mac,
-                                               frame_payload, sizeof(frame_payload))
-                          : NIC::receive(buf, &src_mac, &dst_mac,
-                                         frame_payload, sizeof(frame_payload));
-
-    if (frame_size < static_cast<int>(sizeof(Header))) {
-        Debug::log("[Protocol] receive(): frame too small");
-        NIC::free(buf);
         return -1;
     }
 
-    // Extrai header do protocolo
+    NIC_Address src_mac, dst_mac;
+    std::uint8_t frame_payload[1500];
+
+    int frame_size = _nic->receive(buf, &src_mac, &dst_mac, frame_payload, sizeof(frame_payload));
+
+    if (frame_size < static_cast<int>(sizeof(Header))) {
+        Debug::log("[Protocol] receive(): frame too small");
+        _nic->free(buf);
+        return -1;
+    }
+
     Header header;
     std::memcpy(&header, frame_payload, sizeof(Header));
 
-    // Protocol não filtra por porta - apenas por ethertype (já feito pela NIC)
-    // A porta de destino está no header e será retornada no Address
-    // Filtragem por porta é responsabilidade da aplicação (Component/Communicator)
-
-    // Extrai dados
     unsigned int payload_size = header.size;
     if (payload_size > size) {
-        payload_size = size; // Trunca se buffer pequeno
+        payload_size = size;
     }
 
     if (payload_size > 0) {
         std::memcpy(data, frame_payload + sizeof(Header), payload_size);
     }
 
-    // Preenche endereço de origem (MAC + porta virtual do header)
     if (from) {
         from->paddr = src_mac;
         from->port = header.src_port;
     }
 
-    {
-        std::uint16_t src_p = header.src_port;
-        std::uint16_t dst_p = header.dst_port;
-        Debug::log("[Protocol] DELIVER src_port=", src_p,
-                  " dst_port=", dst_p,
-                  " payload_size=", payload_size);
-        Sniffer::log_message("Protocol RX", frame_payload + sizeof(Header), static_cast<uint16_t>(payload_size));
-    }
+    Debug::log("[Protocol] DELIVER src_port=", header.src_port,
+               " dst_port=", header.dst_port, " payload_size=", payload_size);
 
-    if (_nic) _nic->free_impl(buf);
-    else NIC::free(buf);
+    _nic->free(buf);
     return static_cast<int>(payload_size);
 }
 
 template <typename NIC>
 void Protocol<NIC>::attach_impl()
 {
-    // Attach to instance NIC when available; fallback to singleton
-    if (_nic) {
-        static_cast<typename NIC::ObservedBase*>(_nic)->attach(static_cast<typename NIC::Observer*>(this), PROTOCOL_NUMBER);
-        Debug::log("[Protocol] Attached to NIC instance for protocol 0x",
-                  std::hex, PROTOCOL_NUMBER, std::dec);
-    } else {
-        NIC::attach(static_cast<typename NIC::Observer*>(this), PROTOCOL_NUMBER);
-        Debug::log("[Protocol] Attached to NIC singleton for protocol 0x",
-                  std::hex, PROTOCOL_NUMBER, std::dec);
-    }
+    _nic->attach(static_cast<typename NIC::Observer*>(this), PROTOCOL_NUMBER);
+    Debug::log("[Protocol] Attached to NIC for protocol 0x",
+               std::hex, PROTOCOL_NUMBER, std::dec);
 }
 
 template <typename NIC>
 void Protocol<NIC>::detach_impl()
 {
-    if (_nic) {
-        static_cast<typename NIC::ObservedBase*>(_nic)->detach(static_cast<typename NIC::Observer*>(this), PROTOCOL_NUMBER);
-    } else {
-        NIC::detach(static_cast<typename NIC::Observer*>(this), PROTOCOL_NUMBER);
-    }
+    _nic->detach(static_cast<typename NIC::Observer*>(this), PROTOCOL_NUMBER);
 }
 
 template <typename NIC>
@@ -773,12 +668,8 @@ void Protocol<NIC>::stop_ptp()
 {
     _ptp_running = false;
 
-    // Acorda receptor bloqueado (sem depender de timeout)
-    if (_nic) {
-        _nic->interrupt_observers(PROTOCOL_NUMBER);
-    } else {
-        NIC::interrupt(PROTOCOL_NUMBER);
-    }
+    // Acorda receptor bloqueado
+    _nic->interrupt_observers(PROTOCOL_NUMBER);
 
     if (_ptp_master_thread.joinable()) {
         _ptp_master_thread.join();
@@ -804,8 +695,8 @@ void Protocol<NIC>::ptp_master_thread_func()
         msg1.serialize(buffer1);
 
         NIC_Address broadcast{{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}};
-        Address broadcast_addr(broadcast, PTP_PORT);
-        Address from_addr(_nic ? _nic->address() : NIC::address(), PTP_PORT);
+        Address broadcast_addr(broadcast, 0);
+        Address from_addr(_nic->address(), 0);
 
         send_impl(from_addr, broadcast_addr, buffer1, PTPMessage::serialized_size());
         uint64_t t1_copy = t1;  // Copy to avoid binding issues
@@ -842,7 +733,7 @@ void Protocol<NIC>::ptp_receiver_thread_func()
         Address from;
         uint8_t ptp_buffer[PTPMessage::serialized_size() + 16];
 
-        int received = receive_impl(&from, ptp_buffer, sizeof(ptp_buffer), PTP_PORT);
+        int received = receive_impl(&from, ptp_buffer, sizeof(ptp_buffer), 0);
 
         if (received > 0 && received >= static_cast<int>(PTPMessage::serialized_size())) {
             uint64_t receive_time = get_local_timestamp_us();
@@ -974,92 +865,71 @@ void Protocol<NIC>::update_metrics()
 template <typename NIC>
 void Protocol<NIC>::send_join(Quadrant quadrant)
 {
-    uint64_t now = get_sync_timestamp_us();
-
-    JoinMessage join(_origin, now, quadrant);
-
-    uint8_t buffer[JoinMessage::serialized_size()];
-    join.serialize(buffer);
-
-    // Wrap in Message envelope
-    Message msg;
-    msg.msg_type = MSG_JOIN;
-    msg.origin = _origin;
-    msg.set_payload(buffer, JoinMessage::serialized_size());
-
-    // Broadcast to RSUs
+    // JOIN: Header has msg_type=MSG_JOIN and quadrant, no payload needed
     NIC_Address broadcast_mac{{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}};
-    Address broadcast_addr(broadcast_mac, 0xFF);
-    Address from_addr(_nic ? _nic->address_impl() : NIC::address(), 0x01);
+    Address broadcast_addr(broadcast_mac, 0);
+    Address from_addr(_nic->address(), 0);
 
-    uint8_t send_buf[1500];
-    uint16_t size = msg.serialize(send_buf);
-
-    send_impl(from_addr, broadcast_addr, send_buf, size);
+    send_impl(from_addr, broadcast_addr, nullptr, 0, MSG_JOIN);
 
     Debug::log("[Protocol] Sent JOIN to quadrant ", quadrant_str(quadrant));
 }
 
 template <typename NIC>
-void Protocol<NIC>::handle_join(const JoinMessage& join_msg, const Address& sender)
+void Protocol<NIC>::handle_join(const Header& header, const Address& sender)
 {
     if (!_group_manager.is_leader()) {
         return;  // Only RSUs process JOIN
     }
 
-    Debug::log("[Protocol] Received JOIN from origin=", join_msg.origin,
-               " quadrant=", quadrant_str(static_cast<Quadrant>(join_msg.quadrant)));
+    Quadrant quad = static_cast<Quadrant>(header.quadrant);
+    Debug::log("[Protocol] Received JOIN from port=", sender.port,
+               " quadrant=", quadrant_str(quad));
 
-    // Add member to group
+    // Add member to group (use sender port as origin)
     uint64_t now = get_sync_timestamp_us();
-    _group_manager.add_member(join_msg.origin, static_cast<Quadrant>(join_msg.quadrant), now);
+    _group_manager.add_member(static_cast<uint32_t>(sender.port), quad, now);
 
     // Send KEY_DISTRIBUTION in response
-    send_key_distribution(static_cast<Quadrant>(join_msg.quadrant));
+    send_key_distribution(quad);
 }
 
 template <typename NIC>
 void Protocol<NIC>::send_key_distribution(Quadrant quadrant)
 {
-    uint64_t now = get_sync_timestamp_us();
     uint32_t session_key = _group_manager.get_session_key();
 
-    KeyDistributionMessage key_dist(_origin, now, session_key, quadrant);
-
-    uint8_t buffer[KeyDistributionMessage::serialized_size()];
-    key_dist.serialize(buffer);
-
-    // Wrap in Message envelope
-    Message msg;
-    msg.msg_type = MSG_KEY_DISTRIBUTION;
-    msg.origin = _origin;
-    msg.set_payload(buffer, KeyDistributionMessage::serialized_size());
-
-    // Broadcast in quadrant
+    // KEY_DISTRIBUTION: Header has msg_type, payload is session_key (4 bytes)
     NIC_Address broadcast_mac{{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}};
-    Address broadcast_addr(broadcast_mac, 0xFF);
-    Address from_addr(_nic ? _nic->address_impl() : NIC::address(), 0x01);
+    Address broadcast_addr(broadcast_mac, 0);
+    Address from_addr(_nic->address(), 0);
 
-    uint8_t send_buf[1500];
-    uint16_t size = msg.serialize(send_buf);
-
-    send_impl(from_addr, broadcast_addr, send_buf, size);
+    send_impl(from_addr, broadcast_addr, &session_key, sizeof(session_key), MSG_KEY_DISTRIBUTION);
 
     Debug::log("[Protocol] Sent KEY_DISTRIBUTION for quadrant ", quadrant_str(quadrant),
                " session_key=0x", std::hex, session_key, std::dec);
 }
 
 template <typename NIC>
-void Protocol<NIC>::handle_key_distribution(const KeyDistributionMessage& key_msg)
+void Protocol<NIC>::handle_key_distribution(const Header& header, const void* payload, unsigned int payload_size)
 {
-    Debug::log("[Protocol] Received KEY_DISTRIBUTION from RSU origin=", key_msg.origin,
-               " quadrant=", quadrant_str(static_cast<Quadrant>(key_msg.quadrant)),
-               " session_key=0x", std::hex, key_msg.session_key, std::dec);
+    if (payload_size < sizeof(uint32_t)) {
+        Debug::log("[Protocol] KEY_DISTRIBUTION payload too small");
+        return;
+    }
+
+    uint32_t session_key;
+    std::memcpy(&session_key, payload, sizeof(session_key));
+
+    Quadrant quad = static_cast<Quadrant>(header.quadrant);
+
+    Debug::log("[Protocol] Received KEY_DISTRIBUTION quadrant=", quadrant_str(quad),
+               " session_key=0x", std::hex, session_key, std::dec);
 
     // Store session key in GroupManager
-    _group_manager.set_session_key(key_msg.session_key);
+    _group_manager.set_session_key(session_key);
 
-    Debug::log("[Protocol] Authenticated in quadrant ", quadrant_str(static_cast<Quadrant>(key_msg.quadrant)));
+    Debug::log("[Protocol] Authenticated in quadrant ", quadrant_str(quad));
 }
 
 template <typename NIC>

@@ -19,10 +19,8 @@
  * - Fornece send() para Component enviar mensagens
  * - Fornece receive() para Component pegar mensagens da fila
  *
- * Template IPC pode ser:
- * - MockIPC (para testes)
- * - ComponentIPCChannel (para produção)
- *
+ *  Template IPC existiu por conta de testes em um MockIPC
+ * 
  * Address = {MAC, Port}
  * - MAC: identifica VM/veículo
  * - Port: identifica Component (é o origin)
