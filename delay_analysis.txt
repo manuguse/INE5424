@@ -1,74 +1,98 @@
 ======================================================================
   V2X MESSAGE DELAY ANALYSIS
+  (Using steady_clock - delays calculated in C++)
 ======================================================================
-  Generated: 2025-12-08 03:26:54
+  Generated: 2025-12-08 04:05:01
   Logs dir:  C:\Users\marce\OneDrive\Área de Trabalho\Facul\SOII\INE5424 - Sistemas Operacionais II\logs\p6
 ======================================================================
 
   Parsing log files...
 ----------------------------------------------------------------------
-  vm10.log:   17 RECV messages,  42 Gateway offsets
-  vm11.log:   24 RECV messages,  44 Gateway offsets
-  vm12.log:   26 RECV messages,  45 Gateway offsets
-  vm13.log:   11 RECV messages,  45 Gateway offsets
-  vm4.log:   15 RECV messages,  45 Gateway offsets
-  vm5.log:   12 RECV messages,  44 Gateway offsets
-  vm6.log:   27 RECV messages,  45 Gateway offsets
-  vm7.log:   26 RECV messages,  45 Gateway offsets
-  vm8.log:   27 RECV messages,  40 Gateway offsets
-  vm9.log:   30 RECV messages,  43 Gateway offsets
+  vm10.log:   47 RECV messages,  45 Gateway offsets
+  vm11.log:   49 RECV messages,  44 Gateway offsets
+  vm12.log:   45 RECV messages,  44 Gateway offsets
+  vm13.log:   48 RECV messages,  44 Gateway offsets
+  vm4.log:   48 RECV messages,  43 Gateway offsets
+  vm5.log:   47 RECV messages,  41 Gateway offsets
+  vm6.log:   46 RECV messages,  41 Gateway offsets
+  vm7.log:   46 RECV messages,  44 Gateway offsets
+  vm8.log:   44 RECV messages,  41 Gateway offsets
+  vm9.log:   46 RECV messages,  40 Gateway offsets
 ----------------------------------------------------------------------
-  Total messages: 215
-  Total offsets:  438
+  Total messages: 466
+  Total offsets:  427
+
+======================================================================
+  SAMPLE MESSAGES (first 10)
+======================================================================
+  VM    Type           local_ts       msg_ts   delay (us)
+----------------------------------------------------------------------
+  VM10  PTP            42804000     42678996       125004
+  VM10  KEYDIST        43890685     42916739       973946
+  VM10  PTP            44021905     43833061       188844
+  VM10  PTP            45595663     44635129       960534
+  VM10  PTP            46663637     45672588       991049
+  VM10  PTP            46745292     46639362       105930
+  VM10  PTP            47828184     47678741       149443
+  VM10  PTP            48868179     48720310       147869
+  VM10  PTP            49872056     49752532       119524
+  VM10  PTP            50893830     50789244       104586
 
 ======================================================================
   PTP OFFSET SUMMARY (from Gateway logs)
 ======================================================================
-  VM            Samples        Avg (us)     StdDev (us)
+  VM            Samples        Avg (us)
 ----------------------------------------------------------------------
-  VM4               45         -612731          559073
-  VM5               44         -144060         1387584
-  VM6               45         1556361         1283519
-  VM7               45        -1041711         1522939
-  VM8               40         -500249          713047
-  VM9               43         -668341          575772
-  VM10              42          947915         1352436
-  VM11              44         -437911         1595118
-  VM12              45          625901         1103616
-  VM13              45         -496299         1072352
+  VM4               43           72118
+  VM5               41           28524
+  VM6               41          270067
+  VM7               44          385874
+  VM8               41          259437
+  VM9               40         -155634
+  VM10              45          131060
+  VM11              44           34018
+  VM12              44          -76111
+  VM13              44          -31812
 
-  [OK] Applied PTP correction to 215 messages
-
-  OVERALL DELAY STATISTICS (PTP-corrected)
+  OVERALL DELAY STATISTICS
 ============================================================
-  Messages:  44
-  Min delay:        15790 us
-  Max delay:       999650 us
-  Avg delay:       527482 us
-  Median:          442707 us
-  Std dev:         330984 us
+  Valid messages:   466
+  Min delay:        1190 us
+  Max delay:     1579703 us
+  Avg delay:      631735 us
+  Median:         669900 us
+  Std dev:        277466 us
 
 ======================================================================
   DELAY BY MESSAGE TYPE
 ======================================================================
 
-  RESPONSE (type=0)
-============================================================
-  Messages:  23
-  Min delay:       110997 us
-  Max delay:       999650 us
-  Avg delay:       625346 us
-  Median:          887188 us
-  Std dev:         361145 us
-
   INTEREST (type=1)
 ============================================================
-  Messages:  21
-  Min delay:        15790 us
-  Max delay:       951882 us
-  Avg delay:       420298 us
-  Median:          376428 us
-  Std dev:         262657 us
+  Valid messages:   2
+  Min delay:     1066478 us
+  Max delay:     1129556 us
+  Avg delay:     1098017 us
+  Median:        1098017 us
+  Std dev:         44603 us
+
+  PTP (type=2)
+============================================================
+  Valid messages:   422
+  Min delay:        1190 us
+  Max delay:     1579703 us
+  Avg delay:      617197 us
+  Median:         664065 us
+  Std dev:        273742 us
+
+  KEYDIST (type=3)
+============================================================
+  Valid messages:   42
+  Min delay:       90039 us
+  Max delay:     1328193 us
+  Avg delay:      755597 us
+  Median:         786951 us
+  Std dev:        274141 us
 
 ======================================================================
   DELAY BY VEHICLE
@@ -76,117 +100,111 @@
 
   Vehicle 1 (VM4)
 ============================================================
-  Messages:  1
-  Min delay:       220035 us
-  Max delay:       220035 us
-  Avg delay:       220035 us
-  Median:          220035 us
-  Std dev:              0 us
+  Valid messages:   48
+  Min delay:      118662 us
+  Max delay:      905567 us
+  Avg delay:      667289 us
+  Median:         673132 us
+  Std dev:        138191 us
+
+  Vehicle 2 (VM5)
+============================================================
+  Valid messages:   47
+  Min delay:        1190 us
+  Max delay:      997156 us
+  Avg delay:      564117 us
+  Median:         700425 us
+  Std dev:        397362 us
 
   Vehicle 3 (VM6)
 ============================================================
-  Messages:  6
-  Min delay:       241755 us
-  Max delay:       890962 us
-  Avg delay:       612312 us
-  Median:          660762 us
-  Std dev:         305313 us
+  Valid messages:   46
+  Min delay:       95684 us
+  Max delay:     1143274 us
+  Avg delay:      589605 us
+  Median:         569349 us
+  Std dev:        260697 us
 
   Vehicle 4 (VM7)
 ============================================================
-  Messages:  5
-  Min delay:       236339 us
-  Max delay:       333525 us
-  Avg delay:       276596 us
-  Median:          270355 us
-  Std dev:          35603 us
+  Valid messages:   46
+  Min delay:        3744 us
+  Max delay:     1129556 us
+  Avg delay:      500957 us
+  Median:         488858 us
+  Std dev:        208152 us
 
   Vehicle 5 (VM8)
 ============================================================
-  Messages:  7
-  Min delay:        98241 us
-  Max delay:       999650 us
-  Avg delay:       640517 us
-  Median:          929962 us
-  Std dev:         419338 us
+  Valid messages:   44
+  Min delay:       25413 us
+  Max delay:     1001694 us
+  Avg delay:      723884 us
+  Median:         828278 us
+  Std dev:        267629 us
 
   Vehicle 6 (VM9)
 ============================================================
-  Messages:  2
-  Min delay:       561472 us
-  Max delay:       638726 us
-  Avg delay:       600099 us
-  Median:          600099 us
-  Std dev:          54627 us
+  Valid messages:   46
+  Min delay:      196960 us
+  Max delay:     1328193 us
+  Avg delay:      699576 us
+  Median:         691358 us
+  Std dev:        196399 us
 
   Vehicle 7 (VM10)
 ============================================================
-  Messages:  4
-  Min delay:       509212 us
-  Max delay:       904326 us
-  Avg delay:       684968 us
-  Median:          663168 us
-  Std dev:         172076 us
+  Valid messages:   47
+  Min delay:       28147 us
+  Max delay:     1035382 us
+  Avg delay:      427521 us
+  Median:         264714 us
+  Std dev:        376952 us
 
   Vehicle 8 (VM11)
 ============================================================
-  Messages:  4
-  Min delay:        15790 us
-  Max delay:       216611 us
-  Avg delay:       137415 us
-  Median:          158630 us
-  Std dev:          93990 us
+  Valid messages:   49
+  Min delay:      562847 us
+  Max delay:     1579703 us
+  Avg delay:      844801 us
+  Median:         867064 us
+  Std dev:        172664 us
 
   Vehicle 9 (VM12)
 ============================================================
-  Messages:  11
-  Min delay:       157316 us
-  Max delay:       996932 us
-  Avg delay:       703648 us
-  Median:          891396 us
-  Std dev:         346639 us
+  Valid messages:   45
+  Min delay:        5089 us
+  Max delay:      997867 us
+  Avg delay:      686312 us
+  Median:         681536 us
+  Std dev:        210973 us
 
   Vehicle 10 (VM13)
 ============================================================
-  Messages:  4
-  Min delay:       100689 us
-  Max delay:       435229 us
-  Avg delay:       304712 us
-  Median:          341464 us
-  Std dev:         146563 us
+  Valid messages:   48
+  Min delay:      213578 us
+  Max delay:     1141191 us
+  Avg delay:      609894 us
+  Median:         580907 us
+  Std dev:        196682 us
 
 ======================================================================
-  SUMMARY TABLE (all values in microseconds)
+  SUMMARY TABLE
 ======================================================================
-  Vehicle         Count          Min          Max          Avg       StdDev
+  Vehicle         Count    Min(us)    Max(us)    Avg(us)   StdDev(us)
 ----------------------------------------------------------------------
-  Vehicle 1           1       220035       220035       220035            0
-  Vehicle 3           6       241755       890962       612312       305313
-  Vehicle 4           5       236339       333525       276596        35603
-  Vehicle 5           7        98241       999650       640517       419338
-  Vehicle 6           2       561472       638726       600099        54627
-  Vehicle 7           4       509212       904326       684968       172076
-  Vehicle 8           4        15790       216611       137415        93990
-  Vehicle 9          11       157316       996932       703648       346639
-  Vehicle 10          4       100689       435229       304712       146563
+  Vehicle 1          48     118662     905567     667289       138191
+  Vehicle 2          47       1190     997156     564117       397362
+  Vehicle 3          46      95684    1143274     589605       260697
+  Vehicle 4          46       3744    1129556     500957       208152
+  Vehicle 5          44      25413    1001694     723884       267629
+  Vehicle 6          46     196960    1328193     699576       196399
+  Vehicle 7          47      28147    1035382     427521       376952
+  Vehicle 8          49     562847    1579703     844801       172664
+  Vehicle 9          45       5089     997867     686312       210973
+  Vehicle 10         48     213578    1141191     609894       196682
 ----------------------------------------------------------------------
-  TOTAL              44        15790       999650       527482       330984
-
-======================================================================
-  SAMPLE: RAW vs CORRECTED DELAYS (first 10 RESPONSE messages)
-======================================================================
-  VM            Raw (us)  Corrected (us)       Diff (us)
-----------------------------------------------------------------------
-  VM11            873253         1079555          206302
-  VM11            512383          206262         -306121
-  VM11            555148         -881907        -1437055
-  VM11            536514         -900541        -1437055
-  VM11            520608        -1620227        -2140835
-  VM11            403454        -1737381        -2140835
-  VM11            519764          216611         -303153
-  VM11            414150          110997         -303153
-  VM12           1023649          183023         -840626
-  VM12            997942          157316         -840626
+  TOTAL             466       1190    1579703     631735       277466
 
 ======================================================================
   Results saved to: C:\Users\marce\OneDrive\Área de Trabalho\Facul\SOII\INE5424 - Sistemas Operacionais II\logs\p6\delay_analysis.txt

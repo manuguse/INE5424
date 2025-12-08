@@ -314,7 +314,9 @@ private:
     // ===================================================
 
     uint64_t get_local_timestamp_us() const {
-        auto now = std::chrono::system_clock::now();
+        // Usa steady_clock para consistência com Component e IPC
+        // steady_clock é monotônico e melhor para medir intervalos
+        auto now = std::chrono::steady_clock::now();
         auto duration = now.time_since_epoch();
         return std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
     }
@@ -440,6 +442,39 @@ private:
                             _is_synced.store(true);
 
                             Debug::log("[Protocol] PTP msg2: T3=", t3, " T4=", t4, " offset=", offset, "us");
+
+                            // Encaminha offset para Components via IPC (MSG_PTP)
+                            // Payload: int64_t offset
+                            uint8_t ptp_ipc_buffer[32];
+                            uint16_t ptp_off = 0;
+
+                            uint8_t ptp_msg_type = static_cast<uint8_t>(MSG_PTP);
+                            std::memcpy(ptp_ipc_buffer + ptp_off, &ptp_msg_type, sizeof(ptp_msg_type));
+                            ptp_off += sizeof(ptp_msg_type);
+
+                            uint64_t ptp_ts = get_local_timestamp_us();
+                            std::memcpy(ptp_ipc_buffer + ptp_off, &ptp_ts, sizeof(ptp_ts));
+                            ptp_off += static_cast<uint16_t>(sizeof(ptp_ts));
+
+                            uint16_t ptp_data_type = 0;
+                            std::memcpy(ptp_ipc_buffer + ptp_off, &ptp_data_type, sizeof(ptp_data_type));
+                            ptp_off += sizeof(ptp_data_type);
+
+                            uint32_t ptp_period = 0;
+                            std::memcpy(ptp_ipc_buffer + ptp_off, &ptp_period, sizeof(ptp_period));
+                            ptp_off += sizeof(ptp_period);
+
+                            // session_key = 0 for PTP (not relevant)
+                            uint32_t ptp_session_key = 0;
+                            std::memcpy(ptp_ipc_buffer + ptp_off, &ptp_session_key, sizeof(ptp_session_key));
+                            ptp_off += static_cast<uint16_t>(sizeof(ptp_session_key));
+
+                            // Payload: the offset itself (int64_t)
+                            std::memcpy(ptp_ipc_buffer + ptp_off, &offset, sizeof(offset));
+                            ptp_off += static_cast<uint16_t>(sizeof(offset));
+
+                            IPC::gateway_send(0, 0xFF, ptp_ipc_buffer, ptp_off, MSG_PTP);
+                            Debug::log("[Protocol] Sent PTP offset=", offset, "us to Components via IPC");
 
                             // Se sincronizou mas ainda não está no grupo, envia JOIN
                             if (!_has_group.load()) {

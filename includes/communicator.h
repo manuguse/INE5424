@@ -98,6 +98,7 @@ public:
         , _produced_type(produced_type)
         , _required_type(required_type)
         , _running(true)
+        , _session_key(0)
     {
         Debug::log("[Communicator] Created port=", _port,
                    " produced=0x", std::hex, _produced_type,
@@ -337,26 +338,51 @@ private:
                        " from port=", from.port,
                        " payload=", msg.payload_size, " bytes");
 
-            // Filtra mensagens por tipo
+            // Filtra mensagens por tipo e session_key
             bool accept = false;
             switch (msg.type) {
                 case MSG_KEYDIST:
+                    // Atualiza session_key e passa para Component
+                    _session_key.store(msg.session_key);
+                    Debug::log("[Communicator] Updated session_key=0x", std::hex, msg.session_key, std::dec);
+                    accept = true;
+                    break;
+                case MSG_PTP:
                 case MSG_SHUTDOWN:
                     accept = true;  // Sempre aceita controle
                     break;
                 case MSG_INTEREST:
-                    accept = (msg.data_type == _produced_type);  // Interest no que produzimos
+                    // Filtra por data_type E session_key
+                    if (msg.data_type == _produced_type) {
+                        uint32_t current_key = _session_key.load();
+                        if (current_key == 0 || msg.session_key == current_key) {
+                            accept = true;
+                        } else {
+                            Debug::log("[Communicator] SECURITY: rejected INTEREST with bad session_key=0x",
+                                       std::hex, msg.session_key, " (expected 0x", current_key, ")", std::dec);
+                        }
+                    }
                     break;
                 case MSG_RESPONSE:
-                    accept = (msg.data_type == _required_type);  // Response do que queremos
+                    // Filtra por data_type E session_key
+                    if (msg.data_type == _required_type) {
+                        uint32_t current_key = _session_key.load();
+                        if (current_key == 0 || msg.session_key == current_key) {
+                            accept = true;
+                        } else {
+                            Debug::log("[Communicator] SECURITY: rejected RESPONSE with bad session_key=0x",
+                                       std::hex, msg.session_key, " (expected 0x", current_key, ")", std::dec);
+                        }
+                    }
                     break;
                 default:
-                    accept = true;  // Outros tipos (PTP, etc)
+                    accept = true;  // Outros tipos desconhecidos
                     break;
             }
 
             if (!accept) {
-                Debug::log("[Communicator] Filtered out: data_type=0x", std::hex, msg.data_type, std::dec);
+                Debug::log("[Communicator] Filtered out: type=", static_cast<int>(msg.type),
+                           " data_type=0x", std::hex, msg.data_type, std::dec);
                 continue;
             }
 
@@ -385,6 +411,7 @@ private:
     uint16_t _produced_type;   // Tipo que Component produz (filtra MSG_INTEREST)
     uint16_t _required_type;   // Tipo que Component quer (filtra MSG_RESPONSE)
     std::atomic<bool> _running;
+    std::atomic<uint32_t> _session_key;  // Chave de sessão atual (atualizada por KEYDIST)
 
     // Fila de mensagens recebidas
     std::queue<QueuedMessage> _queue;

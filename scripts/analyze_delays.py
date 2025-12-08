@@ -9,7 +9,7 @@ Parses log files from logs/p6/vm*.log and calculates:
 - Standard deviation
 - Delay distribution by message type
 
-Uses PTP offset from Gateway logs to correct Component timestamps.
+Now uses delays calculated directly by C++ (steady_clock based).
 
 Usage:
     python scripts/analyze_delays.py [logs_dir]
@@ -22,7 +22,6 @@ Output:
 
 import re
 import sys
-import os
 from pathlib import Path
 from dataclasses import dataclass
 from datetime import datetime
@@ -34,15 +33,13 @@ class RecvMessage:
     """Represents a received message with timing info."""
     vm_id: int
     component_id: int
-    local_ts: int      # Local timestamp (us) - raw steady_clock, needs PTP offset
-    msg_ts: int        # Original message timestamp (us) - already PTP-synchronized
-    delay_us: int      # Delay calculated in C++ (incorrect if no PTP offset)
-    msg_type: int      # Message type (0=RESPONSE, 1=INTEREST, 3=KEYDIST)
+    local_ts: int      # Local timestamp (us) - steady_clock based
+    msg_ts: int        # Original message timestamp (us) - steady_clock based
+    delay_us: int      # Delay calculated in C++ (local_ts - msg_ts)
+    msg_type: int      # Message type (0=RESPONSE, 1=INTEREST, 2=PTP, 3=KEYDIST)
     data_type: int     # Data type
     total_count: int   # Running count of received messages
-    line_number: int = 0  # Line number in log file (for ordering)
-    corrected_delay_us: Optional[int] = None  # Delay after applying PTP offset
-    offset_used: Optional[int] = None  # Which offset was applied
+    line_number: int = 0  # Line number in log file
 
 @dataclass
 class GatewayOffset:
@@ -50,7 +47,7 @@ class GatewayOffset:
     vm_id: int
     second: int        # Runtime second [Xs]
     offset_us: int     # PTP clock offset in microseconds
-    line_number: int = 0  # Line number in log file (for ordering)
+    line_number: int = 0
 
 # Regex pattern for Component RECV messages:
 # [Component X] RECV local_ts=123us msg_ts=456us delay=789us msg_type=0 data_type=1 (total=N)
@@ -91,10 +88,7 @@ class OutputWriter:
             self.file.close()
 
 def parse_log_file(filepath: Path, vm_id: int) -> Tuple[List[RecvMessage], List[GatewayOffset]]:
-    """Parse a single VM log file and extract receive messages and gateway offsets.
-
-    Preserves line numbers to allow finding the most recent offset before each message.
-    """
+    """Parse a single VM log file and extract receive messages and gateway offsets."""
     messages = []
     offsets = []
 
@@ -134,93 +128,42 @@ def parse_log_file(filepath: Path, vm_id: int) -> Tuple[List[RecvMessage], List[
 
     return messages, offsets
 
-def apply_ptp_correction(messages: List[RecvMessage], offsets: List[GatewayOffset]) -> int:
-    """
-    Apply PTP offset correction to message delays.
-
-    For each message, finds the most recent Gateway offset BEFORE that message
-    (based on line numbers in the log file). This handles quadrant changes correctly.
-
-    The Component's local_ts is raw steady_clock time (no PTP offset).
-    To get real delay: corrected_local_ts = local_ts + ptp_offset
-    Real delay = corrected_local_ts - msg_ts
-
-    Returns the number of messages corrected.
-    """
-    if not offsets:
-        return 0
-
-    # Group offsets by VM and sort by line number
-    offsets_by_vm: Dict[int, List[GatewayOffset]] = {}
-    for offset in offsets:
-        if offset.vm_id not in offsets_by_vm:
-            offsets_by_vm[offset.vm_id] = []
-        offsets_by_vm[offset.vm_id].append(offset)
-
-    # Sort offsets by line number for each VM
-    for vm_id in offsets_by_vm:
-        offsets_by_vm[vm_id].sort(key=lambda o: o.line_number)
-
-    corrected_count = 0
-
-    for msg in messages:
-        vm_offsets = offsets_by_vm.get(msg.vm_id)
-        if not vm_offsets:
-            continue
-
-        # Find the most recent offset BEFORE this message (by line number)
-        # This ensures we use the correct offset even after quadrant changes
-        recent_offset = None
-        for offset in vm_offsets:
-            if offset.line_number < msg.line_number:
-                recent_offset = offset
-            else:
-                break  # Offsets are sorted, no need to continue
-
-        if recent_offset is None:
-            # No offset before this message, use the first one available
-            recent_offset = vm_offsets[0]
-
-        # Correct the local timestamp and recalculate delay
-        corrected_local_ts = msg.local_ts + recent_offset.offset_us
-        msg.corrected_delay_us = corrected_local_ts - msg.msg_ts
-        msg.offset_used = recent_offset.offset_us
-        corrected_count += 1
-
-    return corrected_count
-
-def analyze_delays(messages: List[RecvMessage], use_corrected: bool = True) -> Optional[Dict]:
+def analyze_delays(messages: List[RecvMessage]) -> Optional[Dict]:
     """Calculate delay statistics from messages (all values in microseconds)."""
     if not messages:
         return None
 
-    # Choose which delay values to use
-    if use_corrected:
-        delays = [m.corrected_delay_us for m in messages if m.corrected_delay_us is not None]
-    else:
-        delays = [m.delay_us for m in messages]
+    delays = [m.delay_us for m in messages]
 
     if not delays:
         return None
 
-    # Filter out obvious outliers:
-    # - Negative delays are physically impossible
-    # - Delays > 1 second (1,000,000 us) are unrealistic for V2X
-    valid_delays = [d for d in delays if 0 <= d <= 1_000_000]
+    # Filter out outliers:
+    # - Negative delays are physically impossible (clock drift)
+    # - Delays > 2 seconds (2,000,000 us) are unrealistic for V2X in QEMU
+    valid_delays = [d for d in delays if 0 <= d <= 2_000_000]
+    invalid_count = len(delays) - len(valid_delays)
 
     if not valid_delays:
         return None
 
+    # Convert to milliseconds for readability
+    delays_ms = [d / 1000 for d in valid_delays]
+
     return {
         'count': len(valid_delays),
+        'invalid': invalid_count,
         'min_us': min(valid_delays),
         'max_us': max(valid_delays),
         'avg_us': statistics.mean(valid_delays),
         'median_us': statistics.median(valid_delays),
         'stdev_us': statistics.stdev(valid_delays) if len(valid_delays) > 1 else 0,
+        'min_ms': min(delays_ms),
+        'max_ms': max(delays_ms),
+        'avg_ms': statistics.mean(delays_ms),
     }
 
-def analyze_by_type(messages: List[RecvMessage], use_corrected: bool = True) -> Dict[int, Dict]:
+def analyze_by_type(messages: List[RecvMessage]) -> Dict[int, Dict]:
     """Analyze delays grouped by message type."""
     by_type: Dict[int, List[RecvMessage]] = {}
 
@@ -231,13 +174,13 @@ def analyze_by_type(messages: List[RecvMessage], use_corrected: bool = True) -> 
 
     results = {}
     for msg_type, msgs in by_type.items():
-        stats = analyze_delays(msgs, use_corrected)
+        stats = analyze_delays(msgs)
         if stats:
             results[msg_type] = stats
 
     return results
 
-def analyze_by_vm(messages: List[RecvMessage], use_corrected: bool = True) -> Dict[int, Dict]:
+def analyze_by_vm(messages: List[RecvMessage]) -> Dict[int, Dict]:
     """Analyze delays grouped by VM."""
     by_vm: Dict[int, List[RecvMessage]] = {}
 
@@ -248,32 +191,33 @@ def analyze_by_vm(messages: List[RecvMessage], use_corrected: bool = True) -> Di
 
     results = {}
     for vm_id, msgs in sorted(by_vm.items()):
-        stats = analyze_delays(msgs, use_corrected)
+        stats = analyze_delays(msgs)
         if stats:
             results[vm_id] = stats
 
     return results
 
 def print_stats(out: OutputWriter, stats: Optional[Dict], title: str):
-    """Pretty print statistics (all in microseconds)."""
+    """Pretty print statistics."""
     if not stats:
-        out.write(f"\n{title}: No data")
+        out.write(f"\n{title}: No valid data")
         return
 
     out.write(f"\n{title}")
     out.write("=" * 60)
-    out.write(f"  Messages:  {stats['count']}")
-    out.write(f"  Min delay: {stats['min_us']:>12} us")
-    out.write(f"  Max delay: {stats['max_us']:>12} us")
-    out.write(f"  Avg delay: {stats['avg_us']:>12.0f} us")
-    out.write(f"  Median:    {stats['median_us']:>12.0f} us")
-    out.write(f"  Std dev:   {stats['stdev_us']:>12.0f} us")
+    out.write(f"  Valid messages:   {stats['count']}")
+    if stats['invalid'] > 0:
+        out.write(f"  Invalid (filtered): {stats['invalid']}")
+    out.write(f"  Min delay:  {stats['min_us']:>10} us")
+    out.write(f"  Max delay:  {stats['max_us']:>10} us")
+    out.write(f"  Avg delay:  {stats['avg_us']:>10.0f} us")
+    out.write(f"  Median:     {stats['median_us']:>10.0f} us")
+    out.write(f"  Std dev:    {stats['stdev_us']:>10.0f} us")
 
 def print_offset_summary(out: OutputWriter, all_offsets: List[GatewayOffset]):
     """Print summary of PTP offsets found."""
     if not all_offsets:
-        out.write("\n[!] No PTP offsets found in Gateway logs")
-        out.write("    Delays will use raw timestamps (likely incorrect)")
+        out.write("\n  [!] No PTP offsets found in Gateway logs")
         return
 
     # Group by VM
@@ -287,13 +231,26 @@ def print_offset_summary(out: OutputWriter, all_offsets: List[GatewayOffset]):
     out.write("=" * 70)
     out.write("  PTP OFFSET SUMMARY (from Gateway logs)")
     out.write("=" * 70)
-    out.write(f"  {'VM':<10} {'Samples':>10} {'Avg (us)':>15} {'StdDev (us)':>15}")
+    out.write(f"  {'VM':<10} {'Samples':>10} {'Avg (us)':>15}")
     out.write("-" * 70)
 
     for vm_id, offsets in sorted(by_vm.items()):
         avg = statistics.mean(offsets)
-        stdev = statistics.stdev(offsets) if len(offsets) > 1 else 0
-        out.write(f"  VM{vm_id:<7} {len(offsets):>10} {avg:>15.0f} {stdev:>15.0f}")
+        out.write(f"  VM{vm_id:<7} {len(offsets):>10} {avg:>15.0f}")
+
+def print_sample_messages(out: OutputWriter, messages: List[RecvMessage], count: int = 10):
+    """Print sample of messages for debugging."""
+    out.write("")
+    out.write("=" * 70)
+    out.write(f"  SAMPLE MESSAGES (first {count})")
+    out.write("=" * 70)
+    out.write(f"  {'VM':<5} {'Type':<10} {'local_ts':>12} {'msg_ts':>12} {'delay (us)':>12}")
+    out.write("-" * 70)
+
+    for msg in messages[:count]:
+        type_name = MSG_TYPES.get(msg.msg_type, f"TYPE_{msg.msg_type}")
+        out.write(f"  VM{msg.vm_id:<3} {type_name:<10} {msg.local_ts:>12} {msg.msg_ts:>12} "
+                  f"{msg.delay_us:>12}")
 
 def main():
     # Determine logs directory
@@ -315,6 +272,7 @@ def main():
     # Header
     out.write("=" * 70)
     out.write("  V2X MESSAGE DELAY ANALYSIS")
+    out.write("  (Using steady_clock - delays calculated in C++)")
     out.write("=" * 70)
     out.write(f"  Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     out.write(f"  Logs dir:  {logs_dir}")
@@ -354,24 +312,15 @@ def main():
     out.write(f"  Total messages: {len(all_messages)}")
     out.write(f"  Total offsets:  {len(all_offsets)}")
 
+    # Print sample messages
+    print_sample_messages(out, all_messages)
+
     # Print offset summary
     print_offset_summary(out, all_offsets)
 
-    # Apply PTP correction
-    corrected = apply_ptp_correction(all_messages, all_offsets)
-    if corrected > 0:
-        out.write(f"\n  [OK] Applied PTP correction to {corrected} messages")
-        use_corrected = True
-    else:
-        out.write("\n  [!] Could not apply PTP correction, using raw delays")
-        use_corrected = False
-
     # Overall statistics
-    overall_stats = analyze_delays(all_messages, use_corrected)
-    title = "  OVERALL DELAY STATISTICS"
-    if use_corrected:
-        title += " (PTP-corrected)"
-    print_stats(out, overall_stats, title)
+    overall_stats = analyze_delays(all_messages)
+    print_stats(out, overall_stats, "  OVERALL DELAY STATISTICS")
 
     # Statistics by message type
     out.write("")
@@ -379,7 +328,7 @@ def main():
     out.write("  DELAY BY MESSAGE TYPE")
     out.write("=" * 70)
 
-    by_type = analyze_by_type(all_messages, use_corrected)
+    by_type = analyze_by_type(all_messages)
     for msg_type, stats in sorted(by_type.items()):
         type_name = MSG_TYPES.get(msg_type, f"TYPE_{msg_type}")
         print_stats(out, stats, f"  {type_name} (type={msg_type})")
@@ -390,7 +339,7 @@ def main():
     out.write("  DELAY BY VEHICLE")
     out.write("=" * 70)
 
-    by_vm = analyze_by_vm(all_messages, use_corrected)
+    by_vm = analyze_by_vm(all_messages)
     for vm_id, stats in sorted(by_vm.items()):
         vehicle_num = vm_id - 3  # VM4 = Vehicle 1
         print_stats(out, stats, f"  Vehicle {vehicle_num} (VM{vm_id})")
@@ -398,34 +347,20 @@ def main():
     # Summary table
     out.write("")
     out.write("=" * 70)
-    out.write("  SUMMARY TABLE (all values in microseconds)")
+    out.write("  SUMMARY TABLE")
     out.write("=" * 70)
-    out.write(f"  {'Vehicle':<12} {'Count':>8} {'Min':>12} {'Max':>12} {'Avg':>12} {'StdDev':>12}")
+    out.write(f"  {'Vehicle':<12} {'Count':>8} {'Min(us)':>10} {'Max(us)':>10} {'Avg(us)':>10} {'StdDev(us)':>12}")
     out.write("-" * 70)
 
     for vm_id, stats in sorted(by_vm.items()):
         vehicle_num = vm_id - 3
-        out.write(f"  Vehicle {vehicle_num:<4} {stats['count']:>8} {stats['min_us']:>12} "
-                  f"{stats['max_us']:>12} {stats['avg_us']:>12.0f} {stats['stdev_us']:>12.0f}")
+        out.write(f"  Vehicle {vehicle_num:<4} {stats['count']:>8} {stats['min_us']:>10} "
+                  f"{stats['max_us']:>10} {stats['avg_us']:>10.0f} {stats['stdev_us']:>12.0f}")
 
     if overall_stats:
         out.write("-" * 70)
-        out.write(f"  {'TOTAL':<12} {overall_stats['count']:>8} {overall_stats['min_us']:>12} "
-                  f"{overall_stats['max_us']:>12} {overall_stats['avg_us']:>12.0f} {overall_stats['stdev_us']:>12.0f}")
-
-    # Show sample of corrected vs raw delays
-    if use_corrected:
-        out.write("")
-        out.write("=" * 70)
-        out.write("  SAMPLE: RAW vs CORRECTED DELAYS (first 10 RESPONSE messages)")
-        out.write("=" * 70)
-        response_msgs = [m for m in all_messages if m.msg_type == 0 and m.corrected_delay_us is not None][:10]
-        if response_msgs:
-            out.write(f"  {'VM':<6} {'Raw (us)':>15} {'Corrected (us)':>15} {'Diff (us)':>15}")
-            out.write("-" * 70)
-            for msg in response_msgs:
-                diff = msg.corrected_delay_us - msg.delay_us
-                out.write(f"  VM{msg.vm_id:<4} {msg.delay_us:>15} {msg.corrected_delay_us:>15} {diff:>15}")
+        out.write(f"  {'TOTAL':<12} {overall_stats['count']:>8} {overall_stats['min_us']:>10} "
+                  f"{overall_stats['max_us']:>10} {overall_stats['avg_us']:>10.0f} {overall_stats['stdev_us']:>12.0f}")
 
     # Footer
     out.write("")

@@ -109,8 +109,7 @@ public:
      * @param period_s: Período desejado em SEGUNDOS
      */
     void declare_interest(uint32_t period_s) {
-        const uint64_t now = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
+        const uint64_t now = get_sync_timestamp_us();
 
         // Converte segundos para microssegundos
         const uint32_t period_us = period_s * 1000000;
@@ -135,8 +134,7 @@ public:
      * Enviar resposta com dados aleatórios
      */
     void send_response() {
-        const uint64_t now = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
+        const uint64_t now = get_sync_timestamp_us();
 
         // Gera dado aleatório
         uint32_t random_value = static_cast<uint32_t>(now & 0xFFFFFFFF);
@@ -162,9 +160,8 @@ public:
      * @return true se processou com sucesso
      */
     bool receive(const typename Communicator<IPC>::QueuedMessage& msg) {
-        const uint64_t now = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
-        const uint64_t latency = now - msg.timestamp;
+        const uint64_t now = get_sync_timestamp_us();
+        const int64_t latency = static_cast<int64_t>(now) - static_cast<int64_t>(msg.timestamp);
 
         Debug::log("========== RESPONSE RECEIVED ==========");
         Debug::log("  Receiver (this):    origin=", _origin);
@@ -204,8 +201,7 @@ private:
 
             if (!_running) break;
 
-            const uint64_t now = std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()).count();
+            const uint64_t now = get_sync_timestamp_us();
 
             // 1. Verificar se precisa reenviar interesse (após KEYDIST)
             if (_resend_interests.exchange(false)) {
@@ -290,13 +286,19 @@ private:
                 continue;
             }
 
-            // 3. Verificação de MAC (session_key)
-            //    Se não bate, descarta a mensagem
-            if (qmsg.session_key != _session_key.load()) {
-                Debug::log("[Component] Discarding message: session_key mismatch (",
-                           qmsg.session_key, " != ", _session_key.load(), ")");
+            // 3. MSG_PTP - atualiza offset de tempo (vem do Gateway via IPC)
+            if (qmsg.type == Communicator<IPC>::MSG_PTP) {
+                // Payload contém int64_t offset
+                if (qmsg.payload_size >= sizeof(int64_t)) {
+                    int64_t offset;
+                    std::memcpy(&offset, qmsg.payload, sizeof(offset));
+                    _ptp_offset_us.store(offset);
+                    Debug::log("[Component] PTP offset updated: ", offset, "us");
+                }
                 continue;
             }
+
+            // Nota: verificação de session_key é feita no Communicator
 
             // 4. INTEREST para o tipo que produzimos
             if (qmsg.type == Communicator<IPC>::MSG_INTEREST) {
@@ -412,6 +414,17 @@ private:
     uint16_t _produced_type;        // Único tipo produzido por este componente
     uint16_t _required_type;        // Único tipo requerido por este componente
     std::atomic<uint32_t> _session_key{0};  // Chave de sessão para MAC
+    std::atomic<int64_t> _ptp_offset_us{0}; // Offset PTP em microsegundos (recebido do Gateway)
+
+    /**
+     * Retorna timestamp sincronizado via PTP (em microsegundos)
+     * local_time + ptp_offset = synchronized_time
+     */
+    uint64_t get_sync_timestamp_us() const {
+        auto local_ts = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        return static_cast<uint64_t>(local_ts + _ptp_offset_us.load());
+    }
 
     // =========================================================
     // Controle de Interesses Recebidos (para envio de respostas)
