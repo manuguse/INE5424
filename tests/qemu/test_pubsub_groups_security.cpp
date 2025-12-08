@@ -26,6 +26,7 @@
 #include <chrono>
 #include <thread>
 #include <atomic>
+#include <vector>
 #include <sys/wait.h>
 
 #include "../../includes/protocol.h"
@@ -33,6 +34,9 @@
 #include "../../includes/raw_socket_engine.h"
 #include "../../includes/shared_memory_engine.h"
 #include "../../includes/ipc.h"
+#include "../../includes/communicator.h"
+#include "../../includes/message.h"
+#include "../../includes/debug.h"
 // Note: rsu.h is included via nic.h (provides Quadrant enum and RSU class)
 
 // =============================================================================
@@ -40,12 +44,12 @@
 // =============================================================================
 
 static constexpr int NUM_RSUS = 4;
-static constexpr int NUM_VEHICLES = 10;
+static constexpr int NUM_VEHICLES = 10;  // 10 veículos conforme plano original
 static constexpr int TOTAL_VMS = NUM_RSUS + NUM_VEHICLES;  // 14 VMs
 
 static constexpr int TEST_DURATION_S = 45;
 static constexpr int RSU_SYNC_PHASE_S = 5;
-static constexpr int PTP_INTERVAL_MS = 1000;
+static constexpr int PTP_INTERVAL_MS = 1000;  // Reduzido para mais chances de JOIN
 
 // =============================================================================
 // TYPE ALIASES
@@ -53,6 +57,8 @@ static constexpr int PTP_INTERVAL_MS = 1000;
 
 using MyNIC = NIC<RawSocketEngine, SharedMemoryEngine>;
 using MyProtocol = Protocol<MyNIC>;
+using MyCommunicator = Communicator<IPC>;
+using MyMessage = Message<IPC>;
 
 // =============================================================================
 // HELPER FUNCTIONS
@@ -193,19 +199,25 @@ void run_rsu(int vm_id) {
 // =============================================================================
 
 void run_component(int vm_id, int component_id) {
+    // IMPORTANT: Use std::cout directly here, NOT Debug::log!
+    // After fork(), if parent thread was holding Debug::s_mutex, child inherits
+    // it locked, causing deadlock. Use raw cout until we're sure child is running.
     std::cout << "[Component " << component_id << "] Started (PID: " << getpid() << ")" << std::endl;
+    std::cout.flush();
 
     // Determine data types based on component ID
-    uint8_t my_data_type = (component_id % 4) + 1;  // 1-4
-    uint8_t interest_type = ((component_id + 1) % 4) + 1;  // Different type
+    uint16_t my_data_type = static_cast<uint16_t>((component_id % 4) + 1);  // 1-4
+    uint16_t interest_type = static_cast<uint16_t>(((component_id + 1) % 4) + 1);  // Different type
 
-    std::cout << "[Component " << component_id << "] Produces type " << static_cast<int>(my_data_type)
-              << ", interested in type " << static_cast<int>(interest_type) << std::endl;
+    std::cout << "[Component " << component_id << "] Produces type " << my_data_type
+              << ", interested in type " << interest_type << std::endl;
+    std::cout.flush();
 
     // Attach to IPC (shared memory already created by Gateway/Protocol)
     uint16_t my_port = static_cast<uint16_t>(100 + component_id);
 
     std::cout << "[Component " << component_id << "] Calling IPC::attach(" << my_port << ")..." << std::endl;
+    std::cout.flush();
 
     int attach_result = -1;
     try {
@@ -220,39 +232,108 @@ void run_component(int vm_id, int component_id) {
         return;
     }
     std::cout << "[Component " << component_id << "] Attached to IPC on port " << my_port << " (idx=" << attach_result << ")" << std::endl;
-
-    int messages_sent = 0;
+    std::cout.flush();
 
     // Create IPC instance (usa membros static configurados pelo attach)
     IPC ipc;
 
-    // Create addresses
-    IPC::Address my_addr(nullptr, my_port);
-    IPC::Address broadcast_addr(nullptr, 0xFFFF);
+    // Create Communicator (Component -> IPC -> Gateway -> Network)
+    // produced_type: tipo que este Component produz (aceita INTEREST para este tipo)
+    // required_type: tipo que este Component quer (aceita RESPONSE deste tipo)
+    std::cout << "[Component " << component_id << "] Creating Communicator..." << std::endl;
+    std::cout.flush();
 
-    // Main loop - just send INTEREST periodically
-    for (int i = 0; i < TEST_DURATION_S; i++) {
+    MyCommunicator communicator(&ipc, my_port, my_data_type, interest_type);
+
+    std::cout << "[Component " << component_id << "] Communicator created!" << std::endl;
+    std::cout.flush();
+
+    int messages_sent = 0;
+    int messages_received = 0;
+
+    // Main loop - send INTEREST periodically and check for responses
+    for (int i = 0; i < TEST_DURATION_S && communicator.is_running(); i++) {
         // Send INTEREST every 2 seconds
         if (i % 2 == 0) {
-            uint8_t interest_msg[8];
-            interest_msg[0] = interest_type;
-            std::memcpy(&interest_msg[1], &component_id, sizeof(int));
+            // Get synchronized timestamp from IPC
+            uint64_t timestamp = communicator.get_sync_timestamp_us();
 
-            int sent = ipc.send_impl(my_addr, broadcast_addr, interest_msg, sizeof(interest_msg));
-            if (sent > 0) {
+            // Payload: just component_id for identification
+            uint8_t payload_data[4];
+            std::memcpy(payload_data, &component_id, sizeof(int));
+            MyMessage payload(payload_data, sizeof(payload_data));
+
+            // Send INTEREST for the type we're interested in
+            bool sent = communicator.send(
+                my_port,                              // origin
+                timestamp,                            // timestamp
+                MyCommunicator::MSG_INTEREST,         // msg_type
+                interest_type,                        // data_type (what we want)
+                1000000,                              // period (1s in us)
+                0,                                    // session_key (will be filled by Gateway)
+                payload
+            );
+
+            if (sent) {
                 messages_sent++;
-                std::cout << "[Component " << component_id << "] Sent INTEREST for type "
-                          << static_cast<int>(interest_type) << std::endl;
+                std::cout << "[Component " << component_id << "] @" << timestamp << "us SEND INTEREST type="
+                          << interest_type << " (total=" << messages_sent << ")" << std::endl;
+                std::cout.flush();
+            }
+        }
+
+        // Try to receive any messages (non-blocking)
+        MyCommunicator::QueuedMessage msg;
+        while (communicator.try_receive(&msg)) {
+            messages_received++;
+            uint64_t local_ts = communicator.get_sync_timestamp_us();
+            int64_t delay_us = static_cast<int64_t>(local_ts) - static_cast<int64_t>(msg.timestamp);
+            std::cout << "[Component " << component_id << "] RECV local_ts=" << local_ts
+                      << "us msg_ts=" << msg.timestamp << "us delay=" << delay_us << "us"
+                      << " msg_type=" << static_cast<int>(msg.type)
+                      << " data_type=" << msg.data_type
+                      << " (total=" << messages_received << ")" << std::endl;
+            std::cout.flush();
+
+            // If we receive INTEREST for what we produce, send RESPONSE
+            if (msg.type == MyCommunicator::MSG_INTEREST && msg.data_type == my_data_type) {
+                uint64_t timestamp = communicator.get_sync_timestamp_us();
+                uint8_t response_data[8] = {0};
+                response_data[0] = static_cast<uint8_t>(component_id);  // Who produced it
+                MyMessage response_payload(response_data, sizeof(response_data));
+
+                communicator.send(
+                    my_port,
+                    timestamp,
+                    MyCommunicator::MSG_RESPONSE,
+                    my_data_type,                     // data_type (what we produce)
+                    1000000,
+                    msg.session_key,                  // Use same session_key
+                    response_payload
+                );
+                std::cout << "[Component " << component_id << "] @" << timestamp << "us SEND RESPONSE type="
+                          << my_data_type << std::endl;
+                std::cout.flush();
             }
         }
 
         std::this_thread::sleep_for(std::chrono::seconds(1));
     }
 
-    std::cout << "[Component " << component_id << "] Finished. TX=" << messages_sent << std::endl;
+    std::cout << "[Component " << component_id << "] Finished. TX=" << messages_sent << " RX=" << messages_received << std::endl;
+    std::cout.flush();
 
-    IPC::detach();
+    // IMPORTANT: Order matters here!
+    // 1. shutdown() tells receiver_thread to stop
+    // 2. Communicator destructor (when going out of scope) joins receiver_thread
+    // 3. ONLY THEN detach from IPC (unmap shared memory)
+    // If we detach before receiver_thread exits, it crashes accessing unmapped memory!
+    communicator.shutdown();
+    // Let communicator destructor run first (joins receiver_thread)
 }
+
+// Destructor of communicator runs here, joining receiver_thread
+// IPC::detach() is called automatically when process exits
 
 // =============================================================================
 // VEHICLE FUNCTION (VM4+)
@@ -301,6 +382,9 @@ void run_vehicle(int vm_id) {
 
     if (component_pid == 0) {
         // Child process: Component
+        // CRITICAL: Reset Debug mutex immediately after fork to avoid deadlock!
+        // If parent thread was holding Debug::s_mutex, child inherits it locked.
+        Debug::reset_after_fork();
         run_component(vm_id, vehicle_index);
         exit(0);
     } else if (component_pid < 0) {

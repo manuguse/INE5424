@@ -111,8 +111,13 @@ public:
         Debug::log("[Communicator] Destroying...");
         _running = false;
 
-        // Acorda thread se estiver bloqueada
+        // Acorda thread se estiver bloqueada na queue
         _queue_cv.notify_all();
+
+        // Acorda thread se estiver bloqueada em IPC::receive_impl()
+        if (_ipc) {
+            _ipc->request_shutdown();
+        }
 
         // Espera thread terminar
         if (_receiver_thread.joinable()) {

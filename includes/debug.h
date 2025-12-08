@@ -12,6 +12,16 @@ public:
     static void set_enabled(bool v) { s_enabled.store(v, std::memory_order_relaxed); }
     static bool is_enabled() { return s_enabled.load(std::memory_order_relaxed); }
 
+    /**
+     * reset_after_fork() - Call this in child process immediately after fork()!
+     * After fork(), if parent thread held s_mutex, child inherits it locked,
+     * causing deadlock. This reinitializes the mutex to unlocked state.
+     */
+    static void reset_after_fork() {
+        // Placement new to reinitialize the mutex in-place
+        new (&s_mutex) std::mutex();
+    }
+
     template <typename... Args>
     static void log(Args&&... args) {
         if (!is_enabled()) return;
@@ -27,6 +37,6 @@ public:
     }
 
 private:
-    static inline std::atomic<bool> s_enabled{true}; // padrão ligado para manter logs atuais
+    static inline std::atomic<bool> s_enabled{false}; // desabilitado para reduzir overhead (mude para true para debug)
     static inline std::mutex s_mutex;
 };

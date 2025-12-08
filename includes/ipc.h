@@ -3,6 +3,8 @@
 
 #include <cstdint>
 #include <cstring>
+#include <cerrno>
+#include <iostream>
 #include <atomic>
 #include <chrono>
 #include <stdexcept>
@@ -222,6 +224,7 @@ public:
         std::cout << "[IPC::attach] START port=" << component_port
                   << " _region=" << (_region != nullptr ? "set" : "null")
                   << " _is_gateway=" << _is_gateway << std::endl;
+        std::cout.flush();
 
         // Se já é um Component com attach válido, retorna
         if (_region != nullptr && !_is_gateway && _my_component_idx >= 0) {
@@ -231,9 +234,10 @@ public:
 
         // Após fork() de Gateway: filho herda _region mas precisa fazer attach próprio
         // Resetamos para permitir attach correto como Component
+        // NOTE: Don't use Debug::log here - after fork(), parent's mutex may be locked!
         if (_region != nullptr && _is_gateway) {
             std::cout << "[IPC::attach] Post-fork: resetting Gateway state" << std::endl;
-            Debug::log("[IPC] Post-fork: resetting inherited Gateway state for Component attach");
+            std::cout.flush();
             // Não fechamos _shm_fd pois o descritor é compartilhado com pai
             // Apenas resetamos estado local
             _region = nullptr;
@@ -241,15 +245,21 @@ public:
             _is_gateway = false;
             _my_component_idx = -1;
             _my_port = 0;
+            _shutdown_requested = false;  // Reset for new Component
             // eventfds são herdados do pai e continuam válidos
         }
 
         std::cout << "[IPC::attach] Opening shm " << SHM_NAME << std::endl;
-        Debug::log("[IPC] Component attaching, port=", component_port);
+        std::cout.flush();
 
         // 1. Abrir shared memory existente
+        std::cout << "[IPC::attach] Calling shm_open..." << std::endl;
+        std::cout.flush();
         _shm_fd = shm_open(SHM_NAME, O_RDWR, 0666);
+        std::cout << "[IPC::attach] shm_open returned " << _shm_fd << " errno=" << errno << std::endl;
+        std::cout.flush();
         if (_shm_fd == -1) {
+            std::cerr << "[IPC::attach] shm_open FAILED errno=" << errno << " (" << strerror(errno) << ")" << std::endl;
             throw std::runtime_error("IPC::attach() - shm_open failed (Gateway not initialized?)");
         }
 
@@ -284,7 +294,9 @@ public:
         _eventfd_to_gateway = _region->eventfd_to_gateway;
 
         _is_gateway = false;
-        Debug::log("[IPC] Component attached, idx=", _my_component_idx, " port=", _my_port);
+        // NOTE: Don't use Debug::log here - mutex may be deadlocked after fork()
+        std::cout << "[IPC] Component attached, idx=" << _my_component_idx << " port=" << _my_port << std::endl;
+        std::cout.flush();
 
         return _my_component_idx;
     }
@@ -380,6 +392,7 @@ public:
 
     /**
      * receive_impl() - Recebe mensagem do Gateway (blocking)
+     * Returns: message size on success, -1 if shutdown or error
      */
     int receive_impl(Address* from, void* data,
                      unsigned int max_size, uint16_t local_port) {
@@ -391,7 +404,7 @@ public:
         RingSlot* slots = _region->gw_to_comp_slots;
         int idx = _my_component_idx;
 
-        while (true) {
+        while (!_shutdown_requested) {
             // 1. Verificar se há mensagem nova
             uint32_t my_seq = header.read_seq[idx].load(std::memory_order_acquire);
             uint32_t write_seq = header.write_seq.load(std::memory_order_acquire);
@@ -419,8 +432,23 @@ public:
                 }
             }
 
-            // 2. Esperar notificação
+            // 2. Esperar notificação (will be woken up by signal_event or shutdown)
             wait_for_event(_eventfd_to_components);
+        }
+
+        // Shutdown requested
+        return -1;
+    }
+
+    /**
+     * request_shutdown() - Signal that Component is shutting down
+     * This wakes up any blocked receive_impl() calls
+     */
+    void request_shutdown() {
+        _shutdown_requested = true;
+        // Wake up the receiver thread blocked in wait_for_event
+        if (_eventfd_to_components != -1) {
+            signal_event(_eventfd_to_components);
         }
     }
 
@@ -542,6 +570,7 @@ private:
     static bool _is_gateway;
     static int _my_component_idx;
     static uint16_t _my_port;
+    static bool _shutdown_requested;
 
     // =========================================================================
     // Helpers Internos
@@ -588,5 +617,6 @@ inline int IPC::_eventfd_to_gateway = -1;
 inline bool IPC::_is_gateway = false;
 inline int IPC::_my_component_idx = -1;
 inline uint16_t IPC::_my_port = 0;
+inline bool IPC::_shutdown_requested = false;
 
 #endif // IPC_H

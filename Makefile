@@ -1057,7 +1057,7 @@ p6:
 			$(QEMU) \
 				-M $(MACHINE) \
 				-m 1024 \
-				-smp 2 \
+				-smp 1 \
 				-nographic \
 				-no-reboot \
 				-kernel $(KERNEL) \
@@ -1065,14 +1065,13 @@ p6:
 				-append "$(KERNEL_APPEND)" \
 				-netdev socket,id=net$$vm_id,mcast=230.0.0.1:1234,localaddr=127.0.0.1 \
 				-device virtio-net-pci,netdev=net$$vm_id,mac=52:54:00:12:34:$$mac_byte \
-				-object memory-backend-ram,id=ram$$vm_id,size=1024M,share=on \
-				-numa node,memdev=ram$$vm_id \
 				-serial file:logs/p6/vm$$vm_id.log \
 				-monitor none \
 				-display none & \
 			pids="$$pids $$!"; \
 		done; \
-		echo "⏳ All VMs started (4 RSUs + 10 vehicles). Waiting for completion..."; \
+		echo "⏳ All VMs started (4 RSUs + 10 vehicles). Waiting for completion (timeout: 120s)..."; \
+		timeout_counter=0; \
 		while :; do \
 			all_done=1; \
 			for vm_id in 0 1 2 3 4 5 6 7 8 9 10 11 12 13; do \
@@ -1081,9 +1080,14 @@ p6:
 				fi; \
 			done; \
 			[ $$all_done -eq 1 ] && break; \
+			timeout_counter=$$((timeout_counter + 1)); \
+			if [ $$timeout_counter -ge 120 ]; then \
+				echo "⚠️  TIMEOUT reached (120s). Forcing shutdown..."; \
+				break; \
+			fi; \
 			sleep 1; \
 		done; \
-		echo "🛑 All VM tests completed. Stopping QEMU processes..."; \
+		echo "🛑 Stopping QEMU processes..."; \
 		kill $$pids >/dev/null 2>&1 || true; \
 		wait || true \
 	)

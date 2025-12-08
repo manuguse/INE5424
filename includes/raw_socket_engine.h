@@ -434,11 +434,24 @@ inline bool RawSocketEngine::receive_frame()
     }
 
     if (bytes < static_cast<ssize_t>(Ethernet::HEADER_SIZE)) {
+        Debug::log("[RawSocketEngine] Frame DROPPED: too small (", bytes, " < ", Ethernet::HEADER_SIZE, ")");
         _frames_dropped.fetch_add(1);
         return true;
     }
 
     frame.payload_size = bytes - Ethernet::HEADER_SIZE;
+
+    // Filtro rápido: descarta IPv6 multicast (33:33:xx:xx:xx:xx) para reduzir carga
+    // Esses frames são NDP/router solicitation e não são relevantes para nosso protocolo
+    if (frame.dst[0] == 0x33 && frame.dst[1] == 0x33) {
+        return true;  // Descarta silenciosamente, continua recebendo
+    }
+
+    // LOG: Mostra frames recebidos (após filtro IPv6)
+    Debug::log("[RawSocketEngine] RAW_RECV bytes=", bytes,
+               " src=", mac_to_str(Ethernet::from_bytes(frame.src)),
+               " dst=", mac_to_str(Ethernet::from_bytes(frame.dst)),
+               " ethertype=0x", std::hex, static_cast<uint16_t>(frame.ethertype), std::dec);
 
     if (is_frame_for_me(frame)) {
         _frames_received.fetch_add(1);
@@ -452,6 +465,10 @@ inline bool RawSocketEngine::receive_frame()
         if (_rx_callback) {
             _rx_callback(frame);
         }
+    } else {
+        Debug::log("[RawSocketEngine] Frame IGNORED: not for me (dst=",
+                   mac_to_str(Ethernet::from_bytes(frame.dst)),
+                   " mine=", mac_to_str(_configured_mac), ")");
     }
 
     return true;

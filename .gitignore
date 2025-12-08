@@ -4,6 +4,7 @@
 .trae/
 
 # Build artifacts
+initramfs_base/
 build/
 *.o
 *.a

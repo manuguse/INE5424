@@ -150,7 +150,9 @@ public:
         }
 
         Debug::log("[Protocol] SEND src_port=", static_cast<uint16_t>(header.src_port),
-                " dst_port=", static_cast<uint16_t>(header.dst_port), " size=", size);
+                " dst_port=", static_cast<uint16_t>(header.dst_port),
+                " quadrant=", quadrant_str(static_cast<Quadrant>(my_quadrant)),
+                " msg_type=", static_cast<int>(msg_type), " size=", size);
 
         int sent = _nic->send(from.paddr, to.paddr, PROTOCOL_NUMBER, payload, total_size);
         Debug::log("[Protocol] SEND result bytes=", sent);
@@ -391,6 +393,11 @@ private:
             Header header;
             std::memcpy(&header, frame_payload, sizeof(Header));
 
+            Debug::log("[Protocol] RECV src_port=", static_cast<uint16_t>(header.src_port),
+                       " dst_port=", static_cast<uint16_t>(header.dst_port),
+                       " quadrant=", quadrant_str(static_cast<Quadrant>(header.quadrant)),
+                       " msg_type=", static_cast<int>(header.msg_type));
+
             unsigned int payload_size = header.size;
             unsigned int available = static_cast<unsigned int>(frame_size - sizeof(Header));
             if (payload_size > available) {
@@ -540,6 +547,11 @@ private:
             Header header;
             std::memcpy(&header, frame_payload, sizeof(Header));
 
+            Debug::log("[Protocol/RSU] RECV src_port=", static_cast<uint16_t>(header.src_port),
+                       " dst_port=", static_cast<uint16_t>(header.dst_port),
+                       " quadrant=", quadrant_str(static_cast<Quadrant>(header.quadrant)),
+                       " msg_type=", static_cast<int>(header.msg_type));
+
             MsgType msg_type = static_cast<MsgType>(header.msg_type);
             uint64_t now = get_local_timestamp_us();
             unsigned int payload_size = header.size;
@@ -680,7 +692,7 @@ private:
         Header header(static_cast<std::uint16_t>(from.port),
                       static_cast<std::uint16_t>(to.port),
                       static_cast<std::uint16_t>(sizeof(session_key)),
-                      static_cast<std::uint8_t>(QUADRANT_NONE),
+                      static_cast<std::uint8_t>(_rsu->get_quadrant()),
                       MSG_KEYDIST);
 
         unsigned int total_size = sizeof(Header) + sizeof(session_key);
@@ -706,7 +718,8 @@ private:
 
     void handle_quadrant_change(Quadrant new_quadrant)
     {
-        Debug::log("[Protocol] Quadrant change detected: ", quadrant_str(_current_quadrant),
+        // NIC já garante que só notifica quando realmente mudou
+        Debug::log("[Protocol] Quadrant change: ", quadrant_str(_current_quadrant),
                    " -> ", quadrant_str(new_quadrant));
 
         // Bloqueia comunicação
@@ -726,8 +739,7 @@ private:
 
     void send_join()
     {
-        // IMPORTANTE: Sempre pega quadrante atual do NIC, não do cache _current_quadrant
-        // que pode estar desatualizado após rotação de quadrante
+        // Usa this->send() EXATAMENTE igual ao PTP (com payload de 8 bytes)
         Quadrant current_quad = _nic->get_quadrant();
         _current_quadrant = current_quad;  // Atualiza cache
 
@@ -739,8 +751,13 @@ private:
         Address from(self_mac, 0);
         Address to(broadcast_mac, 0xFF);
 
-        // Payload vazio para JOIN (header já contém quadrant)
-        this->send(from, to, nullptr, 0, MSG_JOIN);
+        // Payload de 8 bytes igual ao PTP (envia origin como identificação)
+        uint64_t join_payload = _origin;
+        int result = this->send(from, to, &join_payload, sizeof(join_payload), MSG_JOIN);
+
+        Debug::log("[Protocol] JOIN sent via Protocol::send() result=", result,
+                   " quadrant=", quadrant_str(current_quad),
+                   " origin=", _origin);
     }
 
     // ===================================================

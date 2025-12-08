@@ -231,6 +231,14 @@ private:
     // QUADRANT ROTATION THREAD
     // ===================================================
     void quadrant_rotation_thread_func() {
+        Debug::log("[NIC] Quadrant rotation thread started");
+
+        // Delay inicial de 5s para sincronizar com a fase de sync das RSUs
+        // (RSUs demoram 5s para sincronizar e mover para seus quadrantes)
+        Debug::log("[NIC] Waiting 5s initial delay for RSU sync phase...");
+        for (int i = 0; i < 50 && _quadrant_thread_running.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
         Debug::log("[NIC] Quadrant rotation thread running");
 
         std::random_device rd;
@@ -238,6 +246,7 @@ private:
         std::uniform_int_distribution<int> dist(1, 4);
 
         while (_quadrant_thread_running.load()) {
+            // 10s entre rotações
             for (int i = 0; i < 100 && _quadrant_thread_running.load(); ++i) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
@@ -276,21 +285,35 @@ private:
 
         // Filtragem: aceita se for pra mim ou broadcast
         if (dst != _mac && dst != broadcast_addr) {
+            Debug::log("[NIC] Frame DROPPED: MAC mismatch (dst=", mac_to_str(dst),
+                       " != mine=", mac_to_str(_mac), ")");
             return;
         }
 
         // P6: Filtro de quadrante (simula distância física)
         // Protocol Header: src_port(2) + dst_port(2) + size(2) + quadrant(1) + msg_type(1) = 8 bytes
         // quadrant está no offset 6
-        if (_current_quadrant != QUADRANT_NONE && frame.payload_size >= 8) {
+        if (frame.payload_size >= 8) {
             uint8_t frame_quadrant = frame.payload[6];
 
-            if (frame_quadrant != QUADRANT_NONE &&
-                frame_quadrant != static_cast<uint8_t>(_current_quadrant)) {
-                Debug::log("[NIC] Frame DROPPED: quadrant mismatch (frame=",
-                           quadrant_str(static_cast<Quadrant>(frame_quadrant)),
-                           " != NIC=", quadrant_str(_current_quadrant), ")");
-                return;
+            if (_is_rsu) {
+                // RSU aceita qualquer quadrante (incluindo NONE)
+                Debug::log("[NIC/RSU] Frame accepted: quadrant=",
+                           quadrant_str(static_cast<Quadrant>(frame_quadrant)));
+            } else {
+                // Veículo NÃO aceita quadrant=NONE
+                if (frame_quadrant == QUADRANT_NONE) {
+                    Debug::log("[NIC/Vehicle] Frame DROPPED: rejects quadrant=NONE");
+                    return;
+                }
+
+                // Veículo só aceita frame do seu próprio quadrante
+                if (frame_quadrant != static_cast<uint8_t>(_current_quadrant)) {
+                    Debug::log("[NIC/Vehicle] Frame DROPPED: quadrant mismatch (frame=",
+                               quadrant_str(static_cast<Quadrant>(frame_quadrant)),
+                               " != NIC=", quadrant_str(_current_quadrant), ")");
+                    return;
+                }
             }
         }
 
@@ -298,15 +321,26 @@ private:
 
         BufferType* buf = alloc_internal();
         if (!buf) {
+            Debug::log("[NIC] WARNING: Buffer full, frame DROPPED!");
             return;
         }
 
         buf->data = frame;
 
+        // Só notifica mudança de quadrante se REALMENTE mudou em relação ao último notificado
         if (_quadrant_change_pending.exchange(false)) {
-            buf->quadrant_changed = true;
-            buf->new_quadrant = _pending_new_quadrant;
-            Debug::log("[NIC] Quadrant change notification: ", quadrant_str(buf->new_quadrant));
+            Quadrant pending = _pending_new_quadrant;
+            if (pending != _last_notified_quadrant) {
+                buf->quadrant_changed = true;
+                buf->new_quadrant = pending;
+                _last_notified_quadrant = pending;
+                Debug::log("[NIC] Quadrant change notification: ", quadrant_str(pending));
+            } else {
+                // Mudança pendente mas é o mesmo quadrante - ignora
+                buf->quadrant_changed = false;
+                buf->new_quadrant = _current_quadrant;
+                Debug::log("[NIC] Ignoring spurious quadrant change (already ", quadrant_str(pending), ")");
+            }
         } else {
             buf->quadrant_changed = false;
             buf->new_quadrant = _current_quadrant;
@@ -365,4 +399,5 @@ private:
     std::atomic<bool>    _quadrant_rotation_enabled{false};
     std::atomic<bool>    _quadrant_change_pending{false};
     Quadrant             _pending_new_quadrant{QUADRANT_NONE};
+    Quadrant             _last_notified_quadrant{QUADRANT_NONE};  // Último quadrante notificado ao Protocol
 };
