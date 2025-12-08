@@ -31,12 +31,3 @@ Makefile.old
 *~
 *.bak
 *.tmp
-
-# QEMU generated directories (extracted from initramfs.cpio)
-initramfs_base/
-temp_vm_builds/
-logs/
-
-# Test executables
-test_*
-temp_*_test
